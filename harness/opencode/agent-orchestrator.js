@@ -128,11 +128,16 @@ export default {
     }
 
     void (async () => {
-      let after = null
+      // Start at 0, not "now": watch takes max(cursor, --after), so the first
+      // run returns at once with any mail that arrived while opencode was
+      // down (unacked turns included), the same set `inbox` shows. Without
+      // --after, watch starts at the newest event and a pending turn would sit
+      // unseen until something new arrived. Later runs pass the id the
+      // previous run printed, so nothing between two runs is missed.
+      let after = 0
       try {
       while (!controller.signal.aborted) {
-        const args = ["watch", "--agent", agent, "--timeout", "1800"]
-        if (after) args.push("--after", String(after))
+        const args = ["watch", "--agent", agent, "--timeout", "1800", "--after", String(after)]
         log("spawn watch", args.join(" "))
         const { code, out, err } = await run(bin, args, {
           cwd: directory,
