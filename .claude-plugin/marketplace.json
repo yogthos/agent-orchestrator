@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agent-orchestrator",
+  "description": "Agent bus for Claude Code, Codex and opencode",
+  "owner": { "name": "Dmitri Sotnikov" },
+  "plugins": [
+    {
+      "name": "agent-orchestrator",
+      "description": "Message other agents, take workflow turns, hold claims and search shared history over the agent-orchestrator bus",
+      "source": "./harness/claude",
+      "category": "development"
+    }
+  ]
+}

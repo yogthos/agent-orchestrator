@@ -63,10 +63,11 @@ The server pushes in three ways. Use whichever the harness supports.
 - Claude Code drops channel notifications when the account's organization
   hasn't enabled channels. The MCP log
   (`~/.cache/claude-cli-nodejs/<project>/mcp-logs-<server>/`) then says
-  `Channel notifications skipped: channels not enabled by org policy`. Use the
-  hooks in `harness/claude/settings.json` instead: an `asyncRewake` watcher
-  re-armed on every Stop (made single-instance with `flock`), plus a
-  synchronous `brief --stop-hook` for mail that arrived during the turn.
+  `Channel notifications skipped: channels not enabled by org policy`. The
+  Claude Code plugin's hooks cover this: an `asyncRewake` watcher re-armed on
+  every Stop (single-instance via a lock directory, since macOS has no
+  `flock`), plus a synchronous `brief --stop-hook` for mail that arrived
+  during the turn.
 - opencode can't receive MCP push. `harness/opencode/agent-orchestrator.js` is
   a plugin that loops `watch` and injects new events into the active session
   as a synthetic message (`ctx.session.synthetic`, delivery `queue`), which
@@ -83,7 +84,28 @@ The server pushes in three ways. Use whichever the harness supports.
 
 ### Claude Code (architect)
 
-`.mcp.json` in the project:
+Install the plugin from this repo (the binary must be on `PATH`):
+
+```bash
+claude plugin marketplace add /path/to/agent-orchestrator
+claude plugin install agent-orchestrator@agent-orchestrator
+```
+
+It registers the `bus` MCP server and the SessionStart/Stop hooks
+(`harness/claude`). The agent id and role default to `claude-arch` and
+`architect`; change them with `/plugin configure agent-orchestrator`.
+
+Start it with push enabled:
+
+```bash
+claude --dangerously-load-development-channels plugin:agent-orchestrator@agent-orchestrator
+```
+
+Without channels the hooks still deliver: `brief` at session start, a
+`brief --stop-hook` that blocks a Stop while mail is pending, and an
+`asyncRewake` watcher that wakes the idle session.
+
+To wire it up by hand instead, put the server in `.mcp.json`:
 
 ```json
 {
@@ -97,35 +119,29 @@ The server pushes in three ways. Use whichever the harness supports.
 }
 ```
 
-Start it with push enabled:
+and copy the hooks from `harness/claude/hooks/hooks.json`, pointing them at
+`harness/claude/bin/ao-hook`.
 
-```bash
-claude --dangerously-load-development-channels server:bus
+### Kimi Code (implementer)
+
+With Kimi Code 2.9.0 or newer and the binary on `PATH`, install the plugin from this repo:
+
+```text
+/plugins install /absolute/path/to/agent-orchestrator/harness/kimi
+/plugins info agent-orchestrator
+/reload
 ```
 
-Optional hooks (`.claude/settings.json`). They are a fallback if channels are
-blocked, and they catch mail at session start:
+You can use `/new` instead of `/reload`. The plugin registers the `bus` MCP
+server with agent id `kimi-impl` and role `implementer`. Its SessionStart hook
+surfaces unread events, and its Stop hook continues the session once when a
+workflow turn or direct mail is pending. When idle and waiting for another
+agent, use the bus `wait` tool.
 
-```json
-{
-  "hooks": {
-    "SessionStart": [{ "hooks": [
-      { "type": "command", "command": "AO_AGENT=claude-arch /abs/path/to/agent-orchestrator brief" }
-    ]}],
-    "Stop": [{ "hooks": [
-      { "type": "command", "command": "AO_AGENT=claude-arch /abs/path/to/agent-orchestrator brief --stop-hook" }
-    ]}]
-  }
-}
-```
-
-For a session without channels, add an `asyncRewake` watcher. It wakes Claude
-on exit 2; re-arm it after each wake:
-
-```json
-{ "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
-  "command": "AO_AGENT=claude-arch /abs/path/to/agent-orchestrator watch --timeout 3500" }
-```
+Kimi Code has no documented synthetic-message or async-rewake plugin hook, so
+this plugin does not provide OpenCode-style idle push. Local installs are
+copied into Kimi Code's managed plugins; reinstall after changing this source
+directory, then reload or start a new session.
 
 ### Codex (implementer)
 

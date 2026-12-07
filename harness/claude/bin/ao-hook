@@ -1,0 +1,38 @@
+#!/bin/sh
+# Hook entry point for the agent-orchestrator Claude Code plugin.
+#   ao-hook brief   SessionStart summary of unread events
+#   ao-hook stop    Stop hook: block while it's our turn or direct mail is unread
+#   ao-hook watch   single-instance asyncRewake watcher (exit 2 wakes Claude)
+# The agent id comes from AO_AGENT, else the plugin's `agent` option.
+AO_AGENT="${AO_AGENT:-${CLAUDE_PLUGIN_OPTION_AGENT:-claude-arch}}"
+export AO_AGENT
+
+case "$1" in
+  brief)
+    # Before the MCP server's first join the agent doesn't exist yet; stay quiet.
+    agent-orchestrator brief 2>/dev/null
+    exit 0 ;;
+  stop)
+    agent-orchestrator brief --stop-hook 2>/dev/null
+    exit 0 ;;
+  watch)
+    # macOS has no flock: take a mkdir lock, reclaiming it if its holder died.
+    lock="${TMPDIR:-/tmp}/agent-orchestrator-watch-$AO_AGENT.lock"
+    if ! mkdir "$lock" 2>/dev/null; then
+      pid=$(cat "$lock/pid" 2>/dev/null)
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then exit 0; fi
+      rm -rf "$lock"
+      mkdir "$lock" 2>/dev/null || exit 0
+    fi
+    echo $$ > "$lock/pid"
+    trap 'rm -rf "$lock"' EXIT
+    trap 'exit 0' HUP INT TERM
+    agent-orchestrator watch --timeout 3500
+    rc=$?
+    # Exit 1 means the agent hasn't joined yet; don't surface it as a hook error.
+    [ "$rc" -eq 2 ] && exit 2
+    exit 0 ;;
+  *)
+    echo "usage: ao-hook brief|stop|watch" >&2
+    exit 1 ;;
+esac

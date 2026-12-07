@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [
+      { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ao-hook\" brief" },
+      { "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
+        "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ao-hook\" watch" }
+    ]}],
+    "Stop": [{ "hooks": [
+      { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ao-hook\" stop" },
+      { "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
+        "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ao-hook\" watch" }
+    ]}]
+  }
+}

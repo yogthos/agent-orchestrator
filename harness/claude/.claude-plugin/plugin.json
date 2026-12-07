@@ -1,0 +1,33 @@
+{
+  "name": "agent-orchestrator",
+  "version": "0.1.0",
+  "description": "Agent bus MCP server plus hooks that wake the session when mail or a workflow turn arrives. Needs the agent-orchestrator binary on PATH.",
+  "author": { "name": "Dmitri Sotnikov" },
+  "license": "GPL-3.0",
+  "keywords": ["agents", "mcp", "orchestration", "channel"],
+  "userConfig": {
+    "agent": {
+      "type": "string",
+      "title": "Agent id",
+      "description": "This session's id on the bus (AO_AGENT)",
+      "default": "claude-arch"
+    },
+    "role": {
+      "type": "string",
+      "title": "Role",
+      "description": "Role announced on join (AO_ROLE)",
+      "default": "architect"
+    }
+  },
+  "mcpServers": {
+    "bus": {
+      "command": "agent-orchestrator",
+      "args": ["mcp"],
+      "env": {
+        "AO_AGENT": "${user_config.agent}",
+        "AO_ROLE": "${user_config.role}",
+        "AO_HARNESS": "claude-code"
+      }
+    }
+  }
+}
