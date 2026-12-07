@@ -142,7 +142,10 @@ can't receive push. What works:
   `agent-orchestrator brief --stop-hook`. This keeps Codex going while it is
   its turn.
 - Tell the agent to call `wait` when it has nothing to do. The call blocks
-  until the architect yields, then returns the turn.
+  until the architect yields, then returns the turn. Only do this without the
+  push plugin: with the plugin, a `wait` loop keeps the turn open, so plugin
+  deliveries queue behind it and arrive twice. With the plugin, tell the agent
+  to go idle after each turn and handle bus messages as they arrive.
 - **Not built yet:** run Codex through `codex app-server`, or `codex exec
   resume`, driven by a small relay that follows `watch`.
 
