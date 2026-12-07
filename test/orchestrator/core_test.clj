@@ -40,6 +40,11 @@
     (testing "the quiet record is still in history"
       (is (= "quiet record" (:body (last (log/history c {:kind "verdict"}))))))))
 
+(deftest refuses-a-newer-database
+  (let [[c] (fresh)]
+    (db/execute! c "PRAGMA user_version = 999")
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"schema v999" (db/migrate! c)))))
+
 (deftest threads-and-idempotency
   (let [[c] (fresh)
         m1 (log/append! c {:channel "general" :kind "message" :from "arch" :to "impl" :body "q"})

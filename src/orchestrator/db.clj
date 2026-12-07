@@ -104,6 +104,14 @@
   (with-conn
     (let [applied (schema-version conn)
           total (count migrations/migrations)]
+      ;; An older binary on a newer database would run queries against tables
+      ;; it doesn't know the shape of, and fail later with a confusing SQL
+      ;; error (an opencode service kept a stale server running). Refuse.
+      (when (> applied total)
+        (throw (ex-info (str "the database is at schema v" applied " but this agent-orchestrator"
+                             " only knows v" total "; update the binary (and restart whatever"
+                             " runs it, e.g. `opencode service restart`)")
+                        {:code "schema_too_new" :applied applied :known total})))
       (doseq [[i statements] (map-indexed vector (subvec migrations/migrations (min applied total)))]
         (let [version (+ applied i 1)]
           (jdbc/execute! conn "BEGIN IMMEDIATE")
