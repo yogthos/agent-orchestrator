@@ -119,10 +119,12 @@
     (is (= "arch" (:turn_of w)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not yours"
                           (wf/yield! c b {:workflow id :verdict "submitted"})))
+    (claims/claim! c a "README.md" 600 "rewriting")
     (wf/yield! c a {:workflow id :verdict "ready" :body "SPEC"})
     (let [turn (last (log/inbox c b))]
       (is (= "turn" (:kind turn)))
-      (is (re-find #"SPEC" (:body turn))))
+      (is (re-find #"SPEC" (:body turn)))
+      (is (re-find #"README.md \(arch: rewriting" (:body turn)) "other agents' claims are listed"))
     (is (= "arch" (:turn_of (wf/yield! c b {:workflow id :verdict "submitted" :body "done"}))))
     (is (= "done" (:status (wf/yield! c a {:workflow id :verdict "done"}))))
     (is (= "workflow" (:kind (last (log/inbox c b)))) "the end is announced")))

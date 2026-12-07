@@ -16,6 +16,7 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [orchestrator.claims :as claims]
             [orchestrator.db :as db]
             [orchestrator.log :as log]))
 
@@ -155,8 +156,21 @@
              :role (name (:role st))
              :verdicts (mapv name (keys (:on st)))))))
 
-(defn- turn-text [spec wf state from verdict body]
-  (let [{:keys [role prompt on]} (get-in spec [:states state])]
+(defn- claims-note
+  "Live claims held by agents other than `agent` in the channel, as a line
+  per claim, or nil. Claims are advisory and invisible unless looked for, so
+  the turn, the moment an agent is about to edit, says what is taken."
+  [held agent]
+  (when-let [others (seq (remove #(= agent (:holder %)) held))]
+    (str "Claimed by others (ask the holder before touching these):\n"
+         (apply str (for [{:keys [resource holder note expires_at]} others]
+                      (str "- " resource " (" holder (when note (str ": " note))
+                           ", until " expires_at ")\n")))
+         "\n")))
+
+(defn- turn-text [spec wf state from verdict body held]
+  (let [{:keys [role prompt on]} (get-in spec [:states state])
+        agent (get-in wf [:bindings role])]
     (str "Your turn in workflow " (:id wf) " (" (:spec wf) "), state `" (name state)
          "`, as " (name role) ".\n"
          "Goal: " (:goal wf) "\n\n"
@@ -167,6 +181,7 @@
          (when (pos? (get-in wf [:ledger :steps] 0))
            (str "Earlier turns (specs, reviews, answers): call `history` with workflow \""
                 (:id wf) "\" and kind [\"verdict\"].\n"))
+         (claims-note held agent)
          "When done, call `yield` with workflow \"" (:id wf) "\" and one of: "
          (str/join ", " (map name (keys on))) ".")))
 
@@ -176,7 +191,8 @@
     (log/append! conn {:channel (:channel wf) :kind "turn" :from from
                        :to agent :to-role (when-not agent (name role))
                        :subject (str "Your turn: " (:id wf) " / " (name state))
-                       :body (turn-text spec wf state from verdict body)
+                       :body (turn-text spec wf state from verdict body
+                                        (claims/active conn (:channel wf)))
                        :workflow (:id wf)
                        :data {:workflow (:id wf) :state (name state) :role (name role)
                               :verdicts (mapv name (keys (get-in spec [:states state :on])))}})))
