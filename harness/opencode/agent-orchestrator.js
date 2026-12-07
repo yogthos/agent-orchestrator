@@ -14,8 +14,19 @@
 // AO_BIN overrides the binary (default: agent-orchestrator on PATH).
 
 import { spawn } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join } from "node:path"
+
+// opencode doesn't put plugin stderr in its log, so keep our own.
+const logDir = join(process.env.AO_HOME || join(homedir(), ".agent-orchestrator"))
+function fileLog(...xs) {
+  try {
+    mkdirSync(logDir, { recursive: true })
+    appendFileSync(join(logDir, "opencode-plugin.log"),
+      new Date().toISOString() + " " + xs.map(String).join(" ") + "\n")
+  } catch {}
+}
 
 function configFor(directory) {
   for (const name of ["opencode.json", "opencode.jsonc"]) {
@@ -55,7 +66,7 @@ export default {
     const cfg = configFor(directory)
     const agent = process.env.AO_AGENT || cfg.AO_AGENT
     const bin = process.env.AO_BIN || "agent-orchestrator"
-    const log = (...xs) => console.error("[agent-orchestrator]", ...xs)
+    const log = (...xs) => fileLog(...xs)
     if (!agent) {
       log("no AO_AGENT for", directory, "- push disabled")
       return
@@ -80,9 +91,33 @@ export default {
       }
     })()
 
+    // Before any session event has been seen (e.g. right after a reload),
+    // ask for the most recently updated top-level session in this directory.
+    async function latestSession() {
+      try {
+        const res = await ctx.session.list({ directory, limit: 20 })
+        const items = Array.isArray(res) ? res : res?.items ?? res?.data ?? res?.sessions ?? []
+        const top = items.filter((x) => x && !x.parentID)
+        const stamp = (x) => x.time?.updated ?? x.time?.created ?? x.updated ?? 0
+        top.sort((a, b) => (stamp(b) > stamp(a) ? 1 : stamp(b) < stamp(a) ? -1 : 0))
+        return top[0]?.id ?? null
+      } catch (e) {
+        log("session list failed:", e?.message ?? e)
+        return null
+      }
+    }
+
     async function deliver(text) {
-      while (!sessionID && !controller.signal.aborted) await sleep(1000)
+      if (!sessionID) {
+        sessionID = await latestSession()
+        if (sessionID) log("using most recent session", sessionID)
+      }
+      while (!sessionID && !controller.signal.aborted) {
+        await sleep(2000)
+        sessionID = sessionID ?? (await latestSession())
+      }
       if (controller.signal.aborted) return
+      log("delivering to", sessionID)
       await ctx.session.synthetic({
         sessionID,
         description: "agent-orchestrator bus",
@@ -94,13 +129,16 @@ export default {
 
     void (async () => {
       let after = null
+      try {
       while (!controller.signal.aborted) {
         const args = ["watch", "--agent", agent, "--timeout", "1800"]
         if (after) args.push("--after", String(after))
+        log("spawn watch", args.join(" "))
         const { code, out, err } = await run(bin, args, {
           cwd: directory,
           env: { ...process.env, ...(cfg.AO_DB ? { AO_DB: cfg.AO_DB } : {}) },
         })
+        log("watch exited", code, "aborted=" + controller.signal.aborted)
         if (controller.signal.aborted) break
         if (code === 2) {
           const id = parseInt(out.trim().split("\n").pop(), 10)
@@ -115,10 +153,15 @@ export default {
           await sleep(30000)
         }
       }
+      } catch (e) {
+        log("watch loop crashed:", e?.stack ?? e)
+      }
+      log("watch loop ended")
     })()
 
     log("pushing bus events for", agent, "in", directory)
     return () => {
+      log("cleanup: plugin unloading")
       controller.abort()
       run.current?.kill()
     }
