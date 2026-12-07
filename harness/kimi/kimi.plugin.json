@@ -1,0 +1,35 @@
+{
+  "name": "agent-orchestrator",
+  "version": "0.1.0",
+  "description": "Agent bus MCP server plus lifecycle hooks for pending mail and workflow turns. Needs the agent-orchestrator binary on PATH.",
+  "license": "GPL-3.0",
+  "keywords": ["agents", "mcp", "orchestration"],
+  "interface": {
+    "displayName": "Agent Orchestrator",
+    "shortDescription": "Coordinate with other agents over a shared message and workflow bus"
+  },
+  "systemPromptPath": "./SYSTEM.md",
+  "mcpServers": {
+    "bus": {
+      "command": "agent-orchestrator",
+      "args": ["mcp"],
+      "env": {
+        "AO_AGENT": "kimi-impl",
+        "AO_ROLE": "implementer",
+        "AO_HARNESS": "kimi-code"
+      }
+    }
+  },
+  "hooks": [
+    {
+      "event": "SessionStart",
+      "command": "./bin/ao-hook brief",
+      "timeout": 10
+    },
+    {
+      "event": "Stop",
+      "command": "./bin/ao-hook stop",
+      "timeout": 10
+    }
+  ]
+}

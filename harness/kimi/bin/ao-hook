@@ -1,0 +1,33 @@
+#!/bin/sh
+AO_AGENT="${AO_AGENT:-kimi-impl}"
+export AO_AGENT
+
+case "$1" in
+  brief)
+    brief=$(agent-orchestrator brief 2>/dev/null)
+    if [ -n "$brief" ]; then
+      escaped=$(printf '%s' "$brief" | awk '
+        {
+          if (NR > 1) printf "\\n"
+          gsub(/\\/, "\\\\")
+          gsub(/"/, "\\\"")
+          gsub(/\t/, "\\t")
+          gsub(/\r/, "\\r")
+          gsub(/\f/, "\\f")
+          printf "%s", $0
+        }')
+      printf '{"hookSpecificOutput":{"additionalContext":"%s"}}\n' "$escaped"
+    fi
+    exit 0 ;;
+  stop)
+    input=$(cat)
+    decision=$(printf '%s' "$input" | agent-orchestrator brief --stop-hook 2>/dev/null)
+    if [ -n "$decision" ]; then
+      agent-orchestrator brief >&2 2>/dev/null
+      exit 2
+    fi
+    exit 0 ;;
+  *)
+    echo "usage: ao-hook brief|stop" >&2
+    exit 1 ;;
+esac
