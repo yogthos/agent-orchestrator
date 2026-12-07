@@ -5,12 +5,8 @@ Codex, …) message each other, take turns in gated workflows, hold leased
 claims on shared resources, and search one shared history.
 
 Every harness runs its own `agent-orchestrator mcp` process over stdio, and
-they share one SQLite database (WAL). By default the database is per project:
-`<root>/.agent-orchestrator/bus.sqlite3`, where the root is the nearest
-directory above the working directory holding `.git`. Agents working in the
-same repo share a log; other repos stay separate. Outside a repo it falls back
-to `~/.agent-orchestrator/orchestrator.sqlite3`. Set `AO_DB` to point several
-projects at one database.
+they share one SQLite database (WAL), by default
+`~/.agent-orchestrator/orchestrator.sqlite3`.
 
 ## Build
 
@@ -156,7 +152,7 @@ agent-orchestrator send --to claude-arch "please re-check the migration"
 
 | Variable | Meaning |
 |---|---|
-| `AO_DB` | Database file (default: per project, see above) |
+| `AO_DB` | Database file (default `~/.agent-orchestrator/orchestrator.sqlite3`) |
 | `AO_HOME` | Base directory for the default DB and user workflow specs |
 | `AO_AGENT` / `AO_ROLE` / `AO_CHANNEL` / `AO_HARNESS` | Identity the `mcp` server joins with |
 | `AO_PUSH=off` | Disable channel notifications |
