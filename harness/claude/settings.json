@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [
+      { "type": "command",
+        "command": "AO_AGENT=claude-arch agent-orchestrator brief" },
+      { "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
+        "command": "AO_AGENT=claude-arch flock -n /tmp/agent-orchestrator-watch-claude-arch.lock agent-orchestrator watch --timeout 3500" }
+    ]}],
+    "Stop": [{ "hooks": [
+      { "type": "command",
+        "command": "AO_AGENT=claude-arch agent-orchestrator brief --stop-hook" },
+      { "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
+        "command": "AO_AGENT=claude-arch flock -n /tmp/agent-orchestrator-watch-claude-arch.lock agent-orchestrator watch --timeout 3500" }
+    ]}]
+  }
+}

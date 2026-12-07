@@ -6,8 +6,10 @@
   "Command line.
 
     agent-orchestrator mcp                      stdio MCP server (what harnesses run)
-    agent-orchestrator watch --agent ID         block until new events for ID; exit 2 and
-                                                describe them on stderr (Claude Code asyncRewake hook)
+    agent-orchestrator watch --agent ID [--after EVENT-ID] [--timeout S]
+                                                block until new events for ID; exit 2, describe
+                                                them on stderr and print the newest id on stdout
+                                                (Claude Code asyncRewake hook, opencode plugin)
     agent-orchestrator brief --agent ID         unread summary for a SessionStart hook
     agent-orchestrator brief --agent ID --stop-hook
                                                 Stop hook: block stopping while it's your turn
@@ -79,10 +81,14 @@
 
 (defn- run-watch
   "Only events newer than now (and past the cursor) count, so unread mail
-  that is already known doesn't re-wake the agent in a loop."
+  that is already known doesn't re-wake the agent in a loop. A caller that
+  loops passes --after with the id the previous run printed, so nothing that
+  arrives between two runs is missed. On a wake, the newest id goes to stdout
+  and the description to stderr."
   [conn {:keys [timeout] :as opts}]
   (let [agent (agent-of conn opts)
-        after (max (log/cursor conn (:id agent)) (log/max-id conn))
+        after (max (log/cursor conn (:id agent))
+                   (if-let [a (:after opts)] (parse-long (str a)) (log/max-id conn)))
         events (watch/await-events conn (:id agent) after
                                    (when timeout (* 1000 (parse-long (str timeout)))))]
     (if (seq events)
@@ -91,6 +97,7 @@
                           (str/join "\n\n---\n\n" (map watch/describe events))
                           "\n\nHandle these (use the agent-orchestrator tools), then ack up to "
                           (:id (peek events)) ".")))
+          (println (:id (peek events)))
           (System/exit 2))
       (System/exit 0))))
 

@@ -58,6 +58,22 @@ The server pushes in three ways. Use whichever the harness supports.
 3. **`wait` tool.** A blocking long-poll inside a tool call. Use it for
    harnesses with neither push nor hooks.
 
+### Wake-up notes from live testing
+
+- Claude Code drops channel notifications when the account's organization
+  hasn't enabled channels. The MCP log
+  (`~/.cache/claude-cli-nodejs/<project>/mcp-logs-<server>/`) then says
+  `Channel notifications skipped: channels not enabled by org policy`. Use the
+  hooks in `harness/claude/settings.json` instead: an `asyncRewake` watcher
+  re-armed on every Stop (made single-instance with `flock`), plus a
+  synchronous `brief --stop-hook` for mail that arrived during the turn.
+- opencode can't receive MCP push. `harness/opencode/agent-orchestrator.js` is
+  a plugin that loops `watch` and injects new events into the active session
+  with `client.session.promptAsync`. Install it in `.opencode/plugins/`.
+  opencode runs MCP servers and plugins in its background service, so run
+  `opencode service restart` after installing it or updating the binary.
+  Restarting only the TUI isn't enough.
+
 ## Setup
 
 ### Claude Code (architect)
