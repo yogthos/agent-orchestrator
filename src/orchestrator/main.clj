@@ -18,7 +18,8 @@
     agent-orchestrator call TOOL [JSON-ARGS] [--agent ID]
                                                 call any MCP tool from a shell; prints its JSON
 
-  Environment: AO_DB (database file, default ~/.agent-orchestrator/orchestrator.sqlite3),
+  Environment: AO_DB (database file; default <project root>/.agent-orchestrator/bus.sqlite3,
+  or ~/.agent-orchestrator/orchestrator.sqlite3 outside a project),
   AO_AGENT / AO_ROLE / AO_CHANNEL / AO_HARNESS (identity for `mcp`; --agent
   defaults to AO_AGENT), AO_PUSH=off to disable channel notifications."
   (:require [clojure.data.json :as json]
@@ -33,8 +34,24 @@
 
 (defn- env [k] (not-empty (System/getenv k)))
 
-(defn db-path []
+(defn project-root
+  "The nearest directory at or above the working directory holding .git or
+  .agent-orchestrator, or nil outside any project."
+  []
+  (loop [dir (.getAbsoluteFile (java.io.File. (System/getProperty "user.dir")))]
+    (cond
+      (nil? dir) nil
+      (or (.exists (java.io.File. dir ".git"))
+          (.isDirectory (java.io.File. dir ".agent-orchestrator"))) dir
+      :else (recur (.getParentFile dir)))))
+
+(defn db-path
+  "AO_DB if set; else per project, <root>/.agent-orchestrator/bus.sqlite3, so
+  agents working in one repo share a log and other repos stay separate; else
+  the global ~/.agent-orchestrator/orchestrator.sqlite3."
+  []
   (or (env "AO_DB")
+      (some-> (project-root) (java.io.File. ".agent-orchestrator/bus.sqlite3") str)
       (str (or (env "AO_HOME") (str (System/getProperty "user.home") "/.agent-orchestrator"))
            "/orchestrator.sqlite3")))
 

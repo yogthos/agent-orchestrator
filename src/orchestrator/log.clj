@@ -125,7 +125,7 @@
 (def quiet-kinds
   "Kinds that are record, not mail: broadcast ones stay in history and out of
   inboxes (and so never wake anyone). Addressed directly, they still arrive."
-  ["note" "verdict" "claim" "release" "workflow"])
+  ["note" "verdict" "claim" "release" "workflow" "task"])
 
 (defn- visible-clause
   "SQL and params for 'events this agent should see', not counting its own."

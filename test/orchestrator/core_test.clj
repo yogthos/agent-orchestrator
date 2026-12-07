@@ -76,7 +76,13 @@
     (is (= "task" (:kind (last (log/inbox c b)))))
     (is (thrown? clojure.lang.ExceptionInfo (tasks/update! c a (:id t) {:status "in_progress"})))
     (is (= "in_progress" (:status (tasks/update! c b (:id t) {:status "in_progress"}))))
-    (is (= "review" (:status (tasks/update! c b (:id t) {:status "review"}))))))
+    (is (= "review" (:status (tasks/update! c b (:id t) {:status "review"}))))
+    (testing "the assignee's own updates go to the creator, not the channel"
+      (is (= ["arch"] (distinct (map :to (filter #(= "task" (:kind %)) (log/inbox c a)))))))
+    (testing "a self-assigned task wakes nobody"
+      (let [n (count (log/inbox c b))]
+        (tasks/create! c a {:title "mine" :assignee "arch"})
+        (is (= n (count (log/inbox c b))))))))
 
 (def spec (wf/load-spec "spec-review"))
 

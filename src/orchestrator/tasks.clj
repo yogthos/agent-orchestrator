@@ -16,9 +16,18 @@
 (defn get-task [conn id]
   (db/fetch-one conn ["SELECT * FROM tasks WHERE id = ?" (long id)]))
 
+(defn- recipient
+  "Who hears about a change: the assignee when someone else made it, else
+  the task's creator when it wasn't them. Nobody else: a change nobody needs
+  to act on is logged without waking anyone (task is a quiet kind)."
+  [task actor]
+  (cond
+    (and (:assignee task) (not= (:assignee task) actor)) (:assignee task)
+    (and (:created_by task) (not= (:created_by task) actor)) (:created_by task)))
+
 (defn- announce! [conn agent task what]
   (log/append! conn {:channel (:channel task) :kind "task" :from (:id agent)
-                     :to (when (not= (:assignee task) (:id agent)) (:assignee task))
+                     :to (recipient task (:id agent))
                      :subject (str "task #" (:id task) " " what ": " (:title task))
                      :body (:body task)
                      :workflow (:workflow_id task)
