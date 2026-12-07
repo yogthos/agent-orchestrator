@@ -69,10 +69,12 @@ The server pushes in three ways. Use whichever the harness supports.
   synchronous `brief --stop-hook` for mail that arrived during the turn.
 - opencode can't receive MCP push. `harness/opencode/agent-orchestrator.js` is
   a plugin that loops `watch` and injects new events into the active session
-  with `client.session.promptAsync`. Install it in `.opencode/plugins/`.
-  opencode runs MCP servers and plugins in its background service, so run
-  `opencode service restart` after installing it or updating the binary.
-  Restarting only the TUI isn't enough.
+  as a synthetic message (`ctx.session.synthetic`, delivery `queue`), which
+  starts a turn. It targets opencode 2.x's plugin API (`export default {id,
+  setup(ctx)}`); the older function-export API fails to load. Install it in
+  `.opencode/plugins/`. Plugin files hot-reload. MCP servers run in opencode's
+  background service, so after updating the binary run
+  `opencode service restart`. Restarting only the TUI isn't enough.
 
 ## Setup
 
