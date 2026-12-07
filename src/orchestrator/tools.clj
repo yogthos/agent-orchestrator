@@ -54,7 +54,7 @@
                        :ack (d b "Acknowledge everything returned.")})}
 
    {:name "ack"
-    :description "Acknowledge events up to and including `up_to` (an event id), moving your read cursor. Defaults to everything currently in your inbox."
+    :description "Acknowledge events up to and including `up_to` (an event id), moving your read cursor. The cursor is yours alone and only governs events addressed to you; ids are shared with other agents' traffic, so gaps are normal and acking past them hides nothing meant for you. Defaults to everything currently in your inbox."
     :inputSchema (obj {:up_to (d i "Last event id handled.")})}
 
    {:name "wait"
@@ -79,7 +79,7 @@
     :inputSchema (obj {:id (d i "Any event id in the thread.")} "id")}
 
    {:name "claim"
-    :description "Take a leased advisory lock on a resource (a file path, module, 'deploy'...). First taker wins; claiming what you hold renews it. Returns claimed=false and the holder if someone else has it."
+    :description "Take a leased advisory lock on a resource in your channel. Name files by their path relative to the repository root (e.g. 'src/app/core.clj'); other resources by a short name ('deploy', 'db-schema'). First taker wins; claiming what you hold renews it. Returns claimed=false and the holder if someone else has it."
     :inputSchema (obj {:resource (d s "Resource name.")
                        :ttl_s (d i "Lease length in seconds (default 900, max 86400).")
                        :note (d s "What you are doing with it.")}
@@ -90,7 +90,7 @@
     :inputSchema (obj {:resource (d s "Resource name.")} "resource")}
 
    {:name "claims"
-    :description "Live claims, optionally only one agent's."
+    :description "Live claims in your channel, optionally only one agent's."
     :inputSchema (obj {:agent (d s "Holder agent id.")})}
 
    {:name "task_create"
@@ -203,15 +203,22 @@
                      targets))]
       {:sent (mapv #(select-keys % [:id :to :to_role :broadcast :thread :duplicate]) sent)})))
 
+(defn- turns-first
+  "Workflow turns lead: they are what unblocks work. Otherwise oldest first."
+  [events]
+  (vec (sort-by (fn [{:keys [kind id]}] [(if (= "turn" kind) 0 1) id]) events)))
+
+(defn- newest-id [events] (reduce max 0 (map :id events)))
+
 (defmethod call "inbox" [{:keys [conn] :as ctx} _ {:keys [limit ack]}]
   (let [agent (me ctx)
         events (log/inbox conn agent (or limit 50))]
     (log/touch! conn (:id agent))
-    (when (and ack (seq events)) (log/ack! conn (:id agent) (:id (peek events))))
-    {:events events
+    (when (and ack (seq events)) (log/ack! conn (:id agent) (newest-id events)))
+    {:events (turns-first events)
      :acknowledged (boolean (and ack (seq events)))
      :hint (when (and (seq events) (not ack))
-             (str "call ack with up_to " (:id (peek events)) " once handled"))}))
+             (str "call ack with up_to " (newest-id events) " once handled"))}))
 
 (defmethod call "ack" [{:keys [conn] :as ctx} _ {:keys [up_to]}]
   (let [agent (me ctx)
@@ -224,9 +231,9 @@
         events (watch/await-events conn (:id agent) (log/cursor conn (:id agent)) (* 1000 secs)
                                    #(boolean (some-> stopped deref)))]
     (log/touch! conn (:id agent))
-    (when (and on-delivered (seq events)) (on-delivered (:id (peek events))))
+    (when (and on-delivered (seq events)) (on-delivered (newest-id events)))
     (if (seq events)
-      {:events events :hint (str "call ack with up_to " (:id (peek events)) " once handled")}
+      {:events (turns-first events) :hint (str "call ack with up_to " (newest-id events) " once handled")}
       {:events [] :timeout true})))
 
 (defmethod call "history" [{:keys [conn] :as ctx} _ {:keys [query channel kind from limit] :as args}]
@@ -248,8 +255,8 @@
   {:released (claims/release! conn (me ctx) resource)})
 
 (defmethod call "claims" [{:keys [conn] :as ctx} _ {:keys [agent]}]
-  (me ctx)
-  {:claims (if agent (claims/active conn agent) (claims/active conn))})
+  (let [{:keys [channel]} (me ctx)]
+    {:claims (if agent (claims/active conn channel agent) (claims/active conn channel))}))
 
 (defmethod call "task_create" [{:keys [conn] :as ctx} _ {:keys [assignee] :as args}]
   (let [agent (me ctx)]

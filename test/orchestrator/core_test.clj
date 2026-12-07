@@ -66,6 +66,10 @@
     (is (not (claims/release! c b "src/x.clj")))
     (is (claims/release! c a "src/x.clj"))
     (is (:claimed (claims/claim! c b "src/x.clj" 60 nil)))
+    (testing "claims are per channel"
+      (let [o (log/agent-row c "other")]
+        (is (:claimed (claims/claim! c o "src/x.clj" 60 nil)))
+        (is (= ["other"] (map :holder (claims/active c "elsewhere"))))))
     (testing "an expired lease is free"
       (db/execute! c ["UPDATE claims SET expires_at = '2000-01-01T00:00:00.000Z'"])
       (is (:claimed (claims/claim! c a "src/x.clj" 60 nil))))))
@@ -129,6 +133,17 @@
     (Thread/sleep 100)
     (log/append! c {:channel "general" :kind "message" :from "arch" :to "impl" :body "ping"})
     (is (= ["ping"] (map :body (deref waiter 2000 :timeout))))))
+
+(deftest turns-lead-the-inbox
+  (let [[c a b] (fresh)
+        ctx (mcp/context c "impl" (fn [_]))]
+    (log/append! c {:channel "general" :kind "message" :from "arch" :to "impl" :body "fyi"})
+    (wf/start! c a {:spec "spec-review" :goal "g" })
+    (wf/yield! c a {:workflow (:id (first (wf/list-workflows c {}))) :verdict "ready" :body "SPEC"})
+    (let [{:keys [events hint]} (-> (mcp/call-tool ctx "inbox" {}) :content first :text
+                                    (json/read-str :key-fn keyword))]
+      (is (= ["turn" "message"] (map :kind events)))
+      (is (re-find (re-pattern (str (reduce max (map :id events)))) hint)))))
 
 (deftest mcp-tool-errors-are-errors
   (let [[c] (fresh)

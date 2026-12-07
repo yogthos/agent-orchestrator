@@ -90,4 +90,21 @@
        ledger     TEXT NOT NULL,
        created_by TEXT,
        created_at TEXT NOT NULL,
-       updated_at TEXT NOT NULL)"]])
+       updated_at TEXT NOT NULL)"]
+
+   ;; v2: claims are scoped to a channel. With one database shared by every
+   ;; project, `src/core.clj` claimed in one project blocked the same path in
+   ;; another.
+   ["CREATE TABLE claims_v2 (
+       channel    TEXT NOT NULL,
+       resource   TEXT NOT NULL,
+       holder     TEXT NOT NULL,
+       note       TEXT,
+       expires_at TEXT NOT NULL,
+       created_at TEXT NOT NULL,
+       PRIMARY KEY (channel, resource))"
+    "INSERT INTO claims_v2 (channel, resource, holder, note, expires_at, created_at)
+       SELECT COALESCE(a.channel, 'general'), c.resource, c.holder, c.note, c.expires_at, c.created_at
+       FROM claims c LEFT JOIN agents a ON a.id = c.holder"
+    "DROP TABLE claims"
+    "ALTER TABLE claims_v2 RENAME TO claims"]])
