@@ -1,0 +1,303 @@
+;; agent-orchestrator - a coordination bus for agents in different harnesses
+;; Copyright (C) 2026 Dmitri Sotnikov
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+(ns orchestrator.workflow
+  "Gated turn-taking between agents, as data.
+
+  A spec (resources/workflows/*.edn) names roles, states and, per state, the
+  role that acts there and the verdicts it may yield. The pure `step` takes a
+  workflow and a verdict and decides where it goes next: gates first (in
+  order, first match wins, as in samizdat's team-solve `decide`), then the
+  state's :on table. `yield!` wraps it: it appends the verdict to the log,
+  moves the workflow, and appends a `turn` event addressed to whoever plays
+  the next role, which is what wakes them."
+  (:require [clojure.data.json :as json]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [orchestrator.db :as db]
+            [orchestrator.log :as log]))
+
+;; --- specs ------------------------------------------------------------------------
+
+(def terminal #{:end :halt})
+
+(defn validate
+  "Problems with `spec`, as strings; empty when it is well formed."
+  [{:keys [name roles start states gates]}]
+  (let [state-ids (set (keys states))
+        target-ok? #(or (terminal %) (state-ids %))]
+    (vec
+     (concat
+      (when (str/blank? (str name)) ["spec needs a :name"])
+      (when-not (map? roles) ["spec needs a :roles map"])
+      (when-not (state-ids start) [(str ":start " start " is not a state")])
+      (for [[sid {:keys [role on]}] states
+            problem (concat
+                     (when-not (contains? roles role) [(str "state " sid " has unknown role " role)])
+                     (when (empty? on) [(str "state " sid " has no :on verdicts")])
+                     (for [[v target] on :when (not (target-ok? target))]
+                       (str "state " sid " verdict " v " goes to unknown state " target)))]
+        problem)
+      (for [{:keys [go in]} gates
+            problem (concat (when-not (target-ok? go) [(str "gate goes to unknown state " go)])
+                            (when (and in (not (state-ids in))) [(str "gate :in unknown state " in)]))]
+        problem)))))
+
+(defn- user-dir []
+  (io/file (or (System/getenv "AO_HOME")
+               (str (System/getProperty "user.home") "/.agent-orchestrator"))
+           "workflows"))
+
+(def builtin ["spec-review"])
+
+(defn load-spec
+  "The spec named `spec-name`: ~/.agent-orchestrator/workflows/<name>.edn wins
+  over the built-in resource of the same name."
+  [spec-name]
+  (when-not (re-matches #"[A-Za-z0-9._-]+" (str spec-name))
+    (throw (ex-info (str "bad workflow name " (pr-str spec-name)) {:code "bad_request"})))
+  (let [f (io/file (user-dir) (str spec-name ".edn"))
+        text (cond (.exists f) (slurp f)
+                   :else (some-> (io/resource (str "workflows/" spec-name ".edn")) slurp))
+        spec (or (some-> text edn/read-string)
+                 (throw (ex-info (str "no workflow spec named " spec-name) {:code "not_found"})))
+        problems (validate spec)]
+    (when (seq problems)
+      (throw (ex-info (str "workflow " spec-name " is invalid: " (str/join "; " problems))
+                      {:code "bad_spec" :problems problems})))
+    spec))
+
+(defn available
+  "Names of the specs that can be started."
+  []
+  (let [dir (user-dir)
+        user (when (.isDirectory dir)
+               (for [f (.listFiles dir) :let [n (.getName f)] :when (str/ends-with? n ".edn")]
+                 (subs n 0 (- (count n) 4))))]
+    (vec (sort (distinct (concat builtin user))))))
+
+;; --- the pure part ------------------------------------------------------------
+
+(def empty-ledger {:steps 0 :runs {} :history []})
+
+(defn- gate-matches? [{:keys [in verdict streak steps]} {:keys [state verdict-given run-length total]}]
+  (and (or (nil? in) (= in state))
+       (or (nil? verdict) (= verdict verdict-given))
+       (or (nil? streak) (>= run-length streak))
+       (or (nil? steps) (>= total steps))))
+
+(defn step
+  "Where `verdict` (a keyword) moves a workflow in `state` with `ledger`.
+  Returns {:ok true :to state-or-terminal :ledger ledger' :why reason} or
+  {:ok false :error message} when the verdict isn't one the state accepts."
+  [spec state ledger verdict]
+  (let [{:keys [on]} (get-in spec [:states state])]
+    (if-not (contains? on verdict)
+      {:ok false
+       :error (str "state " (name state) " accepts " (str/join ", " (map name (keys on)))
+                   "; got " (name verdict))}
+      (let [{prev :verdict n :n} (get-in ledger [:runs state])
+            run-length (if (= prev verdict) (inc n) 1)
+            total (inc (:steps ledger))
+            facts {:state state :verdict-given verdict :run-length run-length :total total}
+            gate (first (filter #(gate-matches? % facts) (:gates spec)))
+            to (if gate (:go gate) (get on verdict))]
+        {:ok true
+         :to to
+         :gate (some-> gate :why)
+         :ledger (-> ledger
+                     (assoc :steps total)
+                     (assoc-in [:runs state] {:verdict verdict :n run-length})
+                     (update :history #(vec (take-last 30 (conj % [state verdict to])))))}))))
+
+;; --- persistence --------------------------------------------------------------------
+
+(defn- kw-ledger
+  "The ledger back from JSON: keyword states and verdicts."
+  [m]
+  (-> m
+      (update :runs (fn [runs] (into {} (for [[k {:keys [verdict n]}] runs]
+                                          [(keyword (name k)) {:verdict (keyword verdict) :n n}]))))
+      (update :history (fn [h] (mapv #(mapv keyword %) h)))))
+
+(defn- row->wf [row]
+  (when row
+    (-> row
+        (update :state keyword)
+        (update :bindings #(json/read-str % :key-fn keyword))
+        (update :ledger #(kw-ledger (json/read-str % :key-fn keyword))))))
+
+(defn get-workflow [conn id]
+  (row->wf (db/fetch-one conn ["SELECT * FROM workflows WHERE id = ?" (str id)])))
+
+(defn list-workflows [conn {:keys [channel status]}]
+  (mapv row->wf
+        (db/fetch conn (into [(str "SELECT * FROM workflows WHERE 1 = 1"
+                                   (when channel " AND channel = ?")
+                                   (when status " AND status = ?")
+                                   " ORDER BY created_at DESC LIMIT 50")]
+                             (remove nil? [channel status])))))
+
+(defn- new-id [spec-name]
+  (str spec-name "-" (subs (str/replace (str (random-uuid)) "-" "") 0 6)))
+
+(defn summary
+  "What an agent is told about a workflow."
+  [{:keys [id spec goal state status bindings ledger]}]
+  (let [s (try (load-spec spec) (catch Throwable _ nil))
+        st (get-in s [:states state])]
+    (cond-> {:id id :spec spec :goal goal :state (name state) :status status
+             :bindings bindings :steps (:steps ledger)}
+      (and st (= "active" status))
+      (assoc :turn_of (get bindings (:role st))
+             :role (name (:role st))
+             :verdicts (mapv name (keys (:on st)))))))
+
+(defn- turn-text [spec wf state from verdict body]
+  (let [{:keys [role prompt on]} (get-in spec [:states state])]
+    (str "Your turn in workflow " (:id wf) " (" (:spec wf) "), state `" (name state)
+         "`, as " (name role) ".\n"
+         "Goal: " (:goal wf) "\n\n"
+         prompt "\n\n"
+         (when from
+           (str "From " from (when verdict (str " (" (name verdict) ")")) ":\n"
+                (if (str/blank? body) "(no message)" body) "\n\n"))
+         (when (pos? (get-in wf [:ledger :steps] 0))
+           (str "Earlier turns (specs, reviews, answers): call `history` with workflow \""
+                (:id wf) "\" and kind [\"verdict\"].\n"))
+         "When done, call `yield` with workflow \"" (:id wf) "\" and one of: "
+         (str/join ", " (map name (keys on))) ".")))
+
+(defn- announce-turn! [conn spec wf state from verdict body]
+  (let [role (get-in spec [:states state :role])
+        agent (get-in wf [:bindings role])]
+    (log/append! conn {:channel (:channel wf) :kind "turn" :from from
+                       :to agent :to-role (when-not agent (name role))
+                       :subject (str "Your turn: " (:id wf) " / " (name state))
+                       :body (turn-text spec wf state from verdict body)
+                       :workflow (:id wf)
+                       :data {:workflow (:id wf) :state (name state) :role (name role)
+                              :verdicts (mapv name (keys (get-in spec [:states state :on])))}})))
+
+(defn- announce-end! [conn wf from status why]
+  (doseq [agent (distinct (vals (:bindings wf))) :when (not= agent from)]
+    (log/append! conn {:channel (:channel wf) :kind "workflow" :from from :to agent
+                       :subject (str "Workflow " (:id wf) " " status)
+                       :body (or why (str "Workflow " (:id wf) " is " status "."))
+                       :workflow (:id wf)
+                       :data {:workflow (:id wf) :status status}})))
+
+(defn start!
+  "Start spec `spec-name` toward `goal`. `bindings` maps role -> agent id;
+  roles left out are filled from agents in the channel that joined with that
+  role. Appends the first turn."
+  [conn agent {:keys [spec goal bindings]}]
+  (let [s (load-spec spec)
+        channel (:channel agent)
+        bound (into {}
+                    (for [role (keys (:roles s))
+                          :let [given (get bindings role (get bindings (name role)))
+                                found (when-not given (:id (first (log/agents-with-role conn channel (name role)))))]
+                          :when (or given found)]
+                      [role (or given found)]))
+        missing (remove bound (keys (:roles s)))]
+    (when (str/blank? goal) (throw (ex-info "a workflow needs a goal" {:code "bad_request"})))
+    (when (seq missing)
+      (throw (ex-info (str "no agent for role(s) " (str/join ", " (map name missing))
+                           "; pass bindings or have an agent join with that role")
+                      {:code "unbound_roles"})))
+    (doseq [[role id] bound :when (not (log/agent-row conn id))]
+      (throw (ex-info (str "agent " id " (for " (name role) ") hasn't joined") {:code "not_found"})))
+    (let [id (new-id (:name s))
+          now (db/now)
+          wf {:id id :channel channel :spec (:name s) :goal goal :state (:start s)
+              :status "active" :bindings bound :ledger empty-ledger}]
+      (db/atomic conn
+                 (fn []
+                   (db/execute! conn ["INSERT INTO workflows
+                                         (id, channel, spec, goal, state, status, bindings, ledger,
+                                          created_by, created_at, updated_at)
+                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)"
+                                      id channel (:name s) goal (name (:start s))
+                                      (json/write-str bound) (json/write-str empty-ledger)
+                                      (:id agent) now now])
+                   (log/append! conn {:channel channel :kind "workflow" :from (:id agent)
+                                      :subject (str "Started " id) :body goal :workflow id
+                                      :data {:workflow id :status "started" :bindings bound}})
+                   (announce-turn! conn s wf (:start s) (:id agent) nil nil)))
+      (summary (get-workflow conn id)))))
+
+(defn yield!
+  "The acting agent finishes its turn with `verdict` and a message `body`."
+  [conn agent {:keys [workflow verdict body]}]
+  (let [wf (or (get-workflow conn workflow)
+               (throw (ex-info (str "no workflow " workflow) {:code "not_found"})))
+        s (load-spec (:spec wf))
+        state (:state wf)
+        role (get-in s [:states state :role])
+        verdict (keyword (str/trim (str verdict)))]
+    (when-not (= "active" (:status wf))
+      (throw (ex-info (str "workflow " workflow " is " (:status wf)) {:code "not_active"})))
+    (when-not (= (:id agent) (get-in wf [:bindings role]))
+      (throw (ex-info (str "it is " (get-in wf [:bindings role]) "'s turn (" (name role)
+                           " in state " (name state) "), not yours")
+                      {:code "not_your_turn"})))
+    (let [{:keys [ok error to ledger gate]} (step s state (:ledger wf) verdict)]
+      (when-not ok (throw (ex-info error {:code "bad_verdict"})))
+      (let [status (case to :end "done" :halt "halted" "active")]
+        (db/atomic
+         conn
+         (fn []
+           (db/execute! conn ["UPDATE workflows SET state = ?, status = ?, ledger = ?, updated_at = ?
+                               WHERE id = ? AND state = ? AND status = 'active'"
+                              (if (terminal to) (name state) (name to)) status
+                              (json/write-str ledger) (db/now) (:id wf) (name state)])
+           (when (zero? (db/change-count conn))
+             (throw (ex-info "the workflow moved while you were yielding" {:code "conflict"})))
+           (log/append! conn {:channel (:channel wf) :kind "verdict" :from (:id agent)
+                              :subject (str (:id wf) " / " (name state) ": " (name verdict))
+                              :body body :workflow (:id wf)
+                              :data {:workflow (:id wf) :state (name state) :verdict (name verdict)
+                                     :to (name to) :gate gate}})
+           (if (terminal to)
+             (announce-end! conn wf (:id agent) status
+                            (str "Workflow " (:id wf) " " status
+                                 (if gate (str ": " gate) (str " after " (name state) " -> " (name verdict)))
+                                 (when-not (str/blank? body) (str "\n\n" body))))
+             (announce-turn! conn s (assoc wf :ledger ledger) to (:id agent) verdict body))))
+        (cond-> (summary (get-workflow conn workflow))
+          gate (assoc :gate gate))))))
+
+(defn control!
+  "Human or supervisor control: `stop`, `resume` (optionally at `state`), or
+  `rebind` (merge `bindings`). Resuming re-announces the current turn."
+  [conn agent {:keys [workflow action state bindings note]}]
+  (let [wf (or (get-workflow conn workflow)
+               (throw (ex-info (str "no workflow " workflow) {:code "not_found"})))
+        s (load-spec (:spec wf))]
+    (case action
+      "stop"
+      (do (db/execute! conn ["UPDATE workflows SET status = 'stopped', updated_at = ? WHERE id = ?"
+                             (db/now) (:id wf)])
+          (announce-end! conn wf (:id agent) "stopped" note))
+
+      "resume"
+      (let [at (if state (keyword state) (:state wf))]
+        (when-not (get-in s [:states at])
+          (throw (ex-info (str "no state " (name at) " in " (:spec wf)) {:code "bad_request"})))
+        (db/execute! conn ["UPDATE workflows SET status = 'active', state = ?, updated_at = ? WHERE id = ?"
+                           (name at) (db/now) (:id wf)])
+        (announce-turn! conn s (get-workflow conn workflow) at (:id agent) nil note))
+
+      "rebind"
+      (let [merged (merge (:bindings wf)
+                          (into {} (for [[k v] bindings] [(keyword (name k)) v])))]
+        (db/execute! conn ["UPDATE workflows SET bindings = ?, updated_at = ? WHERE id = ?"
+                           (json/write-str merged) (db/now) (:id wf)])
+        (when (= "active" (:status wf))
+          (announce-turn! conn s (get-workflow conn workflow) (:state wf) (:id agent) nil note)))
+
+      (throw (ex-info "action must be stop, resume or rebind" {:code "bad_request"})))
+    (summary (get-workflow conn workflow))))

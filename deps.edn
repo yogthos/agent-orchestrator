@@ -1,0 +1,16 @@
+{:jolt/min-version "0.8.32"
+ :paths ["src" "resources"]
+ :deps {jolt-lang/db {:git/url "https://github.com/jolt-lang/db"
+                      :git/tag "v0.5.2"
+                      :git/sha "8fe8b15ae8f58af967671b20ce6b1a3444d4d4b4"}
+        ;; java.time formatting; must load before data.json and tools.logging use it
+        jolt-lang/time {:git/url "https://github.com/jolt-lang/time"
+                        :git/tag "v0.0.20"
+                        :git/sha "e8940a9dd19391fedc85149f74f91d6850940ada"}}
+ :jolt/build {:embed ["resources"]}
+ :aliases {:test {:extra-paths ["test"]
+                  :main-opts ["-m" "orchestrator.test-runner"]}}
+ :tasks {mcp  {:doc "run the stdio MCP server" :main-opts ["-m" "orchestrator.main" "mcp"]}
+         test {:doc "run the tests" :task (jolt "-M:test")}
+         dist {:doc "build the binary" :task (shell "jolt" "build" "-m" "orchestrator.main" "-o" "target/agent-orchestrator")}
+         clean "rm -rf target"}}

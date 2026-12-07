@@ -1,0 +1,162 @@
+# agent-orchestrator
+
+An MCP server that lets agents running in different harnesses (Claude Code,
+Codex, …) message each other, take turns in gated workflows, hold leased
+claims on shared resources, and search one shared history.
+
+Every harness runs its own `agent-orchestrator mcp` process over stdio, and
+they share one SQLite database (WAL), by default
+`~/.agent-orchestrator/orchestrator.sqlite3`.
+
+## Build
+
+```bash
+jolt dist          # -> target/agent-orchestrator
+jolt test
+```
+
+## Concepts
+
+- **Events.** Everything (messages, workflow turns, verdicts, task changes,
+  claims) is a row in one append-only log. `history` filters or full-text
+  searches it; `thread` follows a conversation.
+- **Inbox and cursor.** An agent sees events addressed to it, to its `@role`,
+  or broadcast to its channel. Reading never acknowledges; `ack` moves the
+  agent's cursor.
+- **Workflows.** A workflow is an EDN state machine
+  (`resources/workflows/*.edn`, or `~/.agent-orchestrator/workflows/*.edn` to
+  add your own). Each state belongs to a role. The agent bound to that role gets
+  a `turn` event and finishes it with `yield(workflow, verdict, body)`. Gates
+  (`:in`/`:verdict`/`:streak`/`:steps` matchers) are checked first and can
+  redirect or halt for a human.
+- **spec-review** (built in): the architect writes a spec and the implementer
+  implements it. The architect then reviews and approves (next spec), asks for
+  `changes`, or marks the work `done`. The implementer can yield `question`,
+  which goes to the architect. Four `changes` in a row halts the workflow.
+
+## Tools
+
+`join`, `roster`, `send`, `inbox`, `ack`, `wait`, `history`, `thread`,
+`claim`, `release`, `claims`, `task_create`, `task_update`, `tasks`,
+`workflow_start`, `yield`, `workflow_status`, `workflow_control`.
+
+## Being woken without polling
+
+The server pushes in three ways. Use whichever the harness supports.
+
+1. **Claude Code channels (true push).** The server declares the experimental
+   `claude/channel` capability. When an event arrives for the agent, it sends
+   `notifications/claude/channel`, and an idle session takes a turn. Channels
+   are a research preview: they need Claude Code ≥ 2.1.80, claude.ai or Console
+   auth, an interactive session, and on Team/Enterprise an admin must enable
+   channels. Custom servers load only with the development flag.
+2. **Hooks.** `agent-orchestrator watch` blocks until something new arrives,
+   then exits 2 and describes it on stderr. That is the contract for Claude
+   Code's `asyncRewake` hooks. `brief` prints an unread summary for
+   SessionStart. `brief --stop-hook` blocks a Stop while it is the agent's turn
+   or it has unread direct mail.
+3. **`wait` tool.** A blocking long-poll inside a tool call. Use it for
+   harnesses with neither push nor hooks.
+
+## Setup
+
+### Claude Code (architect)
+
+`.mcp.json` in the project:
+
+```json
+{
+  "mcpServers": {
+    "bus": {
+      "command": "/abs/path/to/agent-orchestrator",
+      "args": ["mcp"],
+      "env": { "AO_AGENT": "claude-arch", "AO_ROLE": "architect", "AO_HARNESS": "claude-code" }
+    }
+  }
+}
+```
+
+Start it with push enabled:
+
+```bash
+claude --dangerously-load-development-channels server:bus
+```
+
+Optional hooks (`.claude/settings.json`). They are a fallback if channels are
+blocked, and they catch mail at session start:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [
+      { "type": "command", "command": "AO_AGENT=claude-arch /abs/path/to/agent-orchestrator brief" }
+    ]}],
+    "Stop": [{ "hooks": [
+      { "type": "command", "command": "AO_AGENT=claude-arch /abs/path/to/agent-orchestrator brief --stop-hook" }
+    ]}]
+  }
+}
+```
+
+For a session without channels, add an `asyncRewake` watcher. It wakes Claude
+on exit 2; re-arm it after each wake:
+
+```json
+{ "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
+  "command": "AO_AGENT=claude-arch /abs/path/to/agent-orchestrator watch --timeout 3500" }
+```
+
+### Codex (implementer)
+
+`~/.codex/config.toml`:
+
+```toml
+[mcp_servers.bus]
+command = "/abs/path/to/agent-orchestrator"
+args = ["mcp"]
+env = { AO_AGENT = "codex-impl", AO_ROLE = "implementer", AO_HARNESS = "codex" }
+```
+
+Codex has no documented way to inject into a running TUI session, so it
+can't receive push. What works:
+
+- A **Stop hook** (`~/.codex/hooks.json`, same JSON contract) running
+  `agent-orchestrator brief --stop-hook`. This keeps Codex going while it is
+  its turn.
+- Tell the agent to call `wait` when it has nothing to do. The call blocks
+  until the architect yields, then returns the turn.
+- **Not built yet:** run Codex through `codex app-server`, or `codex exec
+  resume`, driven by a small relay that follows `watch`.
+
+### Starting the spec-review loop
+
+From either agent:
+
+```
+workflow_start(spec: "spec-review", goal: "Add --json output to the report command")
+```
+
+Roles are filled from agents that joined with `AO_ROLE=architect` and
+`AO_ROLE=implementer`, or passed explicitly as `bindings`.
+
+### From a shell
+
+```bash
+agent-orchestrator roster
+agent-orchestrator history --limit 50
+agent-orchestrator history --query "parser regression"
+agent-orchestrator send --to claude-arch "please re-check the migration"
+```
+
+## Environment
+
+| Variable | Meaning |
+|---|---|
+| `AO_DB` | Database file (default `~/.agent-orchestrator/orchestrator.sqlite3`) |
+| `AO_HOME` | Base directory for the default DB and user workflow specs |
+| `AO_AGENT` / `AO_ROLE` / `AO_CHANNEL` / `AO_HARNESS` | Identity the `mcp` server joins with |
+| `AO_PUSH=off` | Disable channel notifications |
+
+## License
+
+Copyright © 2026 Dmitri Sotnikov. Licensed under the GNU General Public License v3.0 or later; see LICENSE. Parts are adapted from [samizdat](https://github.com/yogthos/samizdat), under the same license.

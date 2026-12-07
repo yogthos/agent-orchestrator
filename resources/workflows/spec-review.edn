@@ -1,0 +1,36 @@
+{:name "spec-review"
+ :doc "One agent writes specs and reviews the work; another implements each spec.
+       The architect owns the goal and decides when it is done."
+ :roles {:architect "Writes specs, answers the implementer's questions, reviews submitted work."
+         :implementer "Implements the current spec, then submits it for review."}
+ :start :spec
+ :states
+ {:spec {:role :architect
+         :prompt "Write the spec for the next piece of work toward the goal: what to build, constraints, and how it will be checked. Put the whole spec in your yield body. Yield `ready` to hand it to the implementer, or `done` if the goal is already met."
+         :on {:ready :implement
+              :done :end}}
+
+  :implement {:role :implementer
+              :prompt "Implement the spec below. When finished, yield `submitted` with a summary of what changed and how to verify it. If the spec is ambiguous or blocked, yield `question` and ask; don't guess."
+              :on {:submitted :review
+                   :question :clarify}}
+
+  :clarify {:role :architect
+            :prompt "The implementer has a question about the spec. Answer it (amend the spec if needed) and yield `answered`."
+            :on {:answered :implement}}
+
+  :review {:role :architect
+           :prompt "Review the submitted implementation against the spec: read the diff, run the checks. Yield `approved` to accept it and move on to the next spec, `changes` with concrete requested changes, or `done` if this completes the goal."
+           :on {:approved :spec
+                :changes :implement
+                :done :end}}}
+
+ ;; Checked in order before :on; the first match wins.
+ ;;   :in      the state that is yielding
+ ;;   :verdict the verdict given
+ ;;   :streak  that state has now given that verdict this many times in a row
+ ;;   :steps   total yields in this workflow so far
+ ;; :go is a state, :end, or :halt (park the workflow for a human).
+ :gates [{:in :review :verdict :changes :streak 4
+          :go :halt :why "Four revision rounds on one spec without approval; needs a human."}
+         {:steps 80 :go :halt :why "Step budget spent."}]}
