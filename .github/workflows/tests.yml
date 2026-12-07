@@ -1,0 +1,72 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  # deps.edn may name GitHub deps by SSH URL; a runner has no key.
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+  GIT_CONFIG_VALUE_0: "git@github.com:"
+  JOLT_VERSION: ""   # empty = latest release
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install SQLite
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev
+
+      - name: Install jolt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fetch() {
+            curl -fsSL --retry 5 --retry-delay 4 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github.raw+json" \
+              https://api.github.com/repos/jolt-lang/jolt/contents/install?ref=main \
+              -o /tmp/jolt-install && test -s /tmp/jolt-install && return 0
+            curl -fsSL --retry 5 --retry-delay 4 --retry-all-errors \
+              https://raw.githubusercontent.com/jolt-lang/jolt/main/install \
+              -o /tmp/jolt-install && test -s /tmp/jolt-install && return 0
+            return 1
+          }
+          for i in 1 2 3 4 5; do
+            fetch && break
+            echo "installer fetch attempt $i failed; retrying in $((i * 8))s" >&2
+            sleep $((i * 8))
+          done
+          head -1 /tmp/jolt-install | grep -q '^#!' || { echo "installer fetch failed" >&2; exit 1; }
+          # Look the release up with the runner's token; anonymous API calls get rate-limited.
+          version="${JOLT_VERSION:-$(gh release view -R jolt-lang/jolt --json tagName -q .tagName)}"
+          bash /tmp/jolt-install --dir "$HOME/.local/bin" --version "$version"
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Cache jolt deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.jolt/gitlibs
+            ~/.jolt/mvnlibs
+          key: jolt-deps-${{ hashFiles('deps.edn') }}
+
+      - name: Run tests
+        run: |
+          jolt --version
+          jolt -M:test
+
+      - name: Build binary
+        run: jolt build -m orchestrator.main -o target/agent-orchestrator && ./target/agent-orchestrator roster
+        env:
+          AO_DB: /tmp/ci.sqlite3

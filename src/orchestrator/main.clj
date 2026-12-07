@@ -15,6 +15,8 @@
     agent-orchestrator send --to ID [--from human] [--subject S] TEXT...
     agent-orchestrator history [--limit N] [--query Q] [--workflow W]
     agent-orchestrator roster
+    agent-orchestrator call TOOL [JSON-ARGS] [--agent ID]
+                                                call any MCP tool from a shell; prints its JSON
 
   Environment: AO_DB (database file, default ~/.agent-orchestrator/orchestrator.sqlite3),
   AO_AGENT / AO_ROLE / AO_CHANNEL / AO_HARNESS (identity for `mcp`; --agent
@@ -144,6 +146,21 @@
           :let [s (workflow/summary w)]]
     (println (str "workflow " (:id s) " " (:state s) " turn of " (:turn_of s) ": " (:goal s)))))
 
+(defn- run-call
+  "Any tool, from a shell: what the MCP server would answer, as JSON."
+  [conn {:keys [agent args]}]
+  (let [[tool json-args] args
+        id (or agent (env "AO_AGENT"))
+        _ (when-not tool (die "call needs a tool name"))
+        tool-args (if json-args
+                    (try (json/read-str json-args :key-fn keyword)
+                         (catch Throwable _ (die "arguments must be a JSON object")))
+                    {})
+        ctx (mcp/context conn id (fn [_]))
+        {:keys [content isError]} (mcp/call-tool ctx tool tool-args)]
+    (println (:text (first content)))
+    (when isError (System/exit 1))))
+
 (defn -main [& argv]
   (let [[cmd & args] argv
         opts (parse-args args)
@@ -154,6 +171,7 @@
             "send" run-send
             "history" run-history
             "roster" run-roster
+            "call" run-call
             (do (println (:doc (meta (find-ns 'orchestrator.main)))) (System/exit (if cmd 1 0))))
         conn (db/open! (db-path))]
     (f conn opts)
