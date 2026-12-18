@@ -2,17 +2,19 @@
  :doc "A team of fresh-context roles solves a task together, modelled on memdoor's
        team-solve. The planner settles what the work is checked against, two
        independent ideators propose approaches, the solver does the work, the
-       tester runs the Check, the reviewer approves or sends it to a fresh
-       repairer, and a fresh judge has the last word. Review and judge failures
-       loop back to repair, bounded by gates."
+       tester runs the Check and Scope report, the reviewer approves or sends it
+       to a fresh repairer, and a fresh judge has the last word. Review and judge
+       failures loop back to repair, and a final verification runs the Check and
+       Scope again before the workflow can finish, bounded by gates."
+ :distinct_agents true
  :roles {:planner "Settles the Deliverable, Check, Scope and Done when, and the approach for the team."
          :ideator-a "Independent ideator: proposes the most direct approach that meets every line of Done when."
          :ideator-b "Independent ideator: proposes an alternative from a different technique family, with tradeoffs."
          :solver "Does the task: changes the tree or writes the deliverable within the Scope, then runs the Check."
          :tester "Runs the Check and Scope report without fixing the work, and reports pass or fail with the evidence."
          :reviewer "Reviews the change against Done when from the diff and Check output; approves or requests changes."
-         :repairer "Fresh repair worker: fixes the review's or judge's findings and reruns the Check."
-         :judge "Fresh final judge that has seen none of the team's reasoning: task and diff only, PASS or FAIL."}
+         :repairer "Fresh repair worker: fixes the latest review, judge or Check findings and reruns the Check."
+         :judge "Fresh final judge that has seen none of the team's reasoning: task and change only, PASS or FAIL."}
  :start :plan
  :states
  {:plan {:role :planner
@@ -20,39 +22,59 @@
          :on {:planned :ideate-a}}
 
   :ideate-a {:role :ideator-a
-             :prompt "You are independent ideator A on this task. Read the goal, the planner's plan from the earlier turn (use `history` with the workflow id and kind [\"verdict\"] if you need it) and the task files. Write the most direct approach you can argue meets every line of Done when: pseudocode or the files and edits in order, the invariant and why it is correct, complexity, edge cases, what could break and how the Check will show it. Stay within the Scope and change nothing the task did not ask for. Yield `proposed` with the whole proposal in your yield body, in markdown, five lines at least."
+             :sees [:plan]
+             :prompt "You are independent ideator A on this task. You see the goal, the planner's plan and the task files; keep your own work independent of the other ideator. Write the most direct approach you can argue meets every line of Done when: pseudocode or the files and edits in order, the invariant and why it is correct, complexity, edge cases, what could break and how the Check will show it. Stay within the Scope and change nothing the task did not ask for. Yield `proposed` with the whole proposal in your yield body, in markdown, five lines at least."
              :on {:proposed :ideate-b}}
 
   :ideate-b {:role :ideator-b
-             :prompt "You are independent ideator B on this task. Read the goal, the planner's plan from the earlier turn and the task files. Write an alternative approach from a different family than the obvious one (a program: if the obvious one is dynamic programming, try greedy, math or a data structure; a change to a codebase: a different place to cut, a different sequence of steps; a document: a different structure or angle), with its tradeoffs against the obvious approach. Include pseudocode or the files and edits in order, correctness, complexity and edge cases. Stay within the Scope and change nothing the task did not ask for. Yield `proposed` with the whole proposal in your yield body, in markdown, five lines at least."
+             :sees [:plan]
+             :prompt "You are independent ideator B on this task. You see the goal, the planner's plan and the task files, and NOT ideator A's proposal: do not read it or ask for it. Write an alternative approach from a different family than the obvious one (a program: if the obvious one is dynamic programming, try greedy, math or a data structure; a change to a codebase: a different place to cut, a different sequence of steps; a document: a different structure or angle), with its tradeoffs against the obvious approach. Include pseudocode or the files and edits in order, correctness, complexity and edge cases. Stay within the Scope and change nothing the task did not ask for. Yield `proposed` with the whole proposal in your yield body, in markdown, five lines at least."
              :on {:proposed :solve}}
 
   :solve {:role :solver
-          :prompt "You are the solver in a fresh context. Read the goal, the task, the planner's plan and both proposals from the earlier turns. Select and justify an approach in the body of your yield, then do the task as the Deliverable says: change the project's files within the Scope, or write the new files it names, complete. Write a first version of the deliverable early and improve it after: a turn that ends without it has done nothing. Touch nothing outside the Scope and change nothing the task did not ask for. Run the Check (the command, or a sample; and the reproduction when one is named) before you finish and fix what it shows. Do not commit, check out, reset or stash: the tree's HEAD stays where it is. The steps after you check the work and the reviewer owns any repair round. Yield `solved` with the chosen approach, what you changed and what the Check printed."
+          :sees [:plan :ideate-a :ideate-b]
+          :prompt "You are the solver in a fresh context. Read the goal, the task, the planner's plan and both proposals supplied above. Select and justify an approach in the body of your yield, then do the task as the Deliverable says: change the project's files within the Scope, or write the new files it names, complete. Write a first version of the deliverable early and improve it after: a turn that ends without it has done nothing. Touch nothing outside the Scope and change nothing the task did not ask for. Run the Check (the command, or a sample; and the reproduction when one is named) before you finish and fix what it shows. Do not commit, check out, reset or stash: the tree's HEAD stays where it is. The steps after you check the work and the reviewer owns any repair round. Yield `solved` with the chosen approach, what you changed and what the Check printed."
           :on {:solved :test}}
 
   :test {:role :tester
-         :prompt "You are the tester. Read the task, the plan, the solver's turn and the current tree. Run the Check exactly as the plan's Check names it (the project command, the samples, or nothing when the judge decides; run the reproduction too when one is named), and check the changed files against the Scope. Do not fix the work yourself. Yield `passed` when the Check passes or there is nothing to run (the judge decides), or `failed` when it fails, with the exact commands, their output, the exit status and any changed files outside the Scope in your yield body."
+         :sees [:plan :solve :repair]
+         :prompt "You are the tester. Read the goal, the plan and the work supplied above, then inspect the current tree. Run the Check exactly as the plan's Check names it (the project command, the samples, or nothing when the judge decides; run the reproduction too when one is named), and check every changed file against the Scope. Do not fix the work yourself. Yield `passed` only when the Check passes or there is nothing to run (the judge decides) AND no changed file is outside the Scope; otherwise yield `failed`. Put the exact commands, their output, the exit status and the full Scope report with any out-of-scope files in your yield body. Yield only `passed` or `failed`."
          :on {:passed :review
-              :failed :review}}
+              :failed :review-failed}}
 
   :review {:role :reviewer
-           :prompt "You are the reviewer. Judge the change against the task's Done when from the evidence: the prompt, the task, the diff, what the Check printed and the Scope report. The verdict is on the work, not on what it says of itself. FAIL when the Check failed, when the change misses something the prompt asks for, changes behaviour the task did not ask to change, removes content the task did not ask to remove, or changes unrelated files outside the Scope that the task does not need (a change outside the Scope that the fix needs is not a reason to fail). Lines of Done when marked (inferred), or that ask for what the prompt does not, are notes in the findings, never a reason to FAIL. On pass yield `approved` with the findings. On failure yield `changes` with concrete repair instructions: what to change, in which file, and why. Yield only `approved` or `changes`."
+           :sees [:plan :solve :repair :test]
+           :prompt "You are the reviewer. The tester reports a passing Check and Scope. Judge the change against the task's Done when from the evidence: the goal, the plan, the diff, what the Check printed and the Scope report. The verdict is on the work, not on what it says of itself. FAIL when the change misses something the prompt asks for, changes behaviour the task did not ask to change, removes content the task did not ask to remove, or changes files the task does not need. Lines of Done when marked (inferred), or that ask for what the prompt does not, are notes in the findings, never a reason to FAIL. On pass yield `approved` with the findings. On failure yield `changes` with concrete repair instructions: what to change, in which file, and why. Yield only `approved` or `changes`."
            :on {:approved :judge
                 :changes :repair}}
 
+  :review-failed {:role :reviewer
+                  :sees [:plan :solve :repair :test]
+                  :prompt "You are the reviewer, and the tester reports a failing Check or a file outside the Scope. You cannot approve this turn. Read the task, plan, change and test report above, then yield `changes` with concrete repair instructions for the repairer: what failed, what to change, in which file, and why. Do not fix the work yourself. Yield only `changes`."
+                  :on {:changes :repair}}
+
   :repair {:role :repairer
-           :prompt "You are the single repair worker in a fresh context. Read the task, plan, the reviewer's or judge's findings and what the Check printed. If the last review passed, change nothing and report that repair was unnecessary. Otherwise correct the work using the review's instructions, as the task needs: keep what is right, fix what is wrong, undo what the task did not ask for, and touch nothing outside the Scope the fix needs. Run the Check (and the reproduction when there is one) to verify the correction. Do not change the task, the plan, the review or the reproduction, and do not start another repair round: the steps after you check the work. Yield `repaired` with what you changed and what the Check printed."
+           :sees [:plan :solve :repair :test :review :review-failed :verify :judge]
+           :prompt "You are the single repair worker in a fresh context. Read the task, plan, the work so far and the latest findings above: a reviewer's `changes` instructions, a judge's `fail` reasons, or a tester's failed Check/Scope report. Correct the work using those findings, as the task needs: keep what is right, fix what is wrong, undo what the task did not ask for, and touch nothing outside the Scope the fix needs. Run the Check (and the reproduction when there is one) to verify the correction. Do not change the task, plan, review or reproduction, and do not start another repair round: the steps after you check the work. Yield `repaired` with what you changed and what the Check printed."
            :on {:repaired :test}}
 
   :judge {:role :judge
-          :prompt "You are the judge in a fresh context: you have seen none of the team's reasoning. Decide whether the change does what the task's Prompt asks, completely and correctly, within its Scope, and nothing the task did not ask. Read the goal, the task, the planner's plan, the change (a diff) and what the final Check printed, not the team's discussion. Done when is the planner's reading of the Prompt: a line marked (inferred), or that asks for what the Prompt does not, is not a reason to FAIL. The verdict is on the work, not on what it reports: a review that finds a bug passes when the bug is real. A change that removes content the task did not ask to remove fails. Yield `pass` or `fail`, with at most ten lines saying why, each tied to a line of the task; on `fail`, include the repair instructions for the worker who fixes it. Yield only `pass` or `fail`."
-          :on {:pass :end
-               :fail :repair}}}
+          :sees [:plan :solve :repair :test]
+          :prompt "You are the judge in a fresh context: you have seen none of the team's reasoning. Work only from the goal, task, plan, change and Check output supplied above, and the tree itself; do not read the reviewer's or the team's discussion. Decide whether the change does what the task's Prompt asks, completely and correctly, within its Scope, and nothing the task did not ask. Done when is the planner's reading of the Prompt: a line marked (inferred), or that asks for what the Prompt does not, is not a reason to FAIL. The verdict is on the work, not on what it reports: a review that finds a bug passes when the bug is real. A change that removes content the task did not ask to remove fails. Yield `pass` or `fail`, with at most ten lines saying why, each tied to a line of the task; on `fail`, include the repair instructions for the worker who fixes it. Yield only `pass` or `fail`."
+          :on {:pass :verify
+               :fail :repair}}
+
+  :verify {:role :tester
+           :sees [:plan]
+           :prompt "You are the verifier. The judge has passed the work; run the task's Check and Scope one last time against the final tree as the plan above names them. Do not fix the work yourself. Yield `passed` only when the Check exits 0 (or there is nothing to run) and no changed file is outside the Scope; otherwise yield `failed`. Put the exact commands, their output, the exit status and the full Scope report in your yield body. Yield only `passed` or `failed`."
+           :on {:passed :end
+                :failed :repair}}}
 
  ;; Checked in order before :on; the first match wins.
  :gates [{:in :review :verdict :changes :streak 4
           :go :halt :why "Four review rounds requested changes without approval; needs a human."}
+         {:in :review-failed :verdict :changes :streak 4
+          :go :halt :why "Four failed-Check repair rounds without a passing test; needs a human."}
          {:in :judge :verdict :fail :streak 2
           :go :halt :why "Two judge rounds failed the work; needs a human."}
          {:steps 60 :go :halt :why "Step budget spent."}]}

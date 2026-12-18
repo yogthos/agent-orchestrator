@@ -130,12 +130,20 @@
     (is (= :solve (next-state :ideate-b :proposed)))
     (is (= :test (next-state :solve :solved)))
     (is (= :review (next-state :test :passed)))
-    (is (= :review (next-state :test :failed)))
+    (is (= :review-failed (next-state :test :failed)))
     (is (= :repair (next-state :review :changes)))
     (is (= :test (next-state :repair :repaired)))
     (is (= :judge (next-state :review :approved)))
-    (is (= :end (next-state :judge :pass)))
-    (is (= :repair (next-state :judge :fail)))))
+    (is (= :repair (next-state :review-failed :changes)))
+    (is (not (:ok (wf/step team-spec :review-failed wf/empty-ledger :approved))))
+    (is (= :verify (next-state :judge :pass)))
+    (is (= :repair (next-state :judge :fail)))
+    (is (= :end (next-state :verify :passed)))
+    (is (= :repair (next-state :verify :failed)))
+    (is (seq (wf/validate (assoc-in team-spec [:states :solve :sees] [:nowhere])))))
+  (is (not (re-find #"change nothing|unnecessary"
+                    (get-in team-spec [:states :repair :prompt])))
+      "repair must act on judge failures too, not skip when the review passed"))
 
 (deftest team-solve-gates-loop-boundaries
   (testing "four `changes` in a row from review halt"
@@ -160,6 +168,109 @@
       (is (:gate run))))
   (testing "the step budget halts"
     (is (= :halt (:to (wf/step team-spec :plan (assoc wf/empty-ledger :steps 59) :planned))))))
+
+(defn- team-setup []
+  (let [c (db/open! ":memory:")
+        roles [:planner :ideator-a :ideator-b :solver :tester :reviewer :repairer :judge]
+        bindings (into {} (for [r roles] [r (str "agent-" (name r))]))]
+    (doseq [id (vals bindings)] (log/join! c {:id id}))
+    (let [w (wf/start! c (log/agent-row c (bindings :planner))
+                       {:spec "team-solve" :goal "solve X" :bindings bindings})]
+      {:c c :bindings bindings :id (:id w) :w w})))
+
+(defn- yield-as!
+  "Yield as whoever plays the current state's role."
+  [{:keys [c bindings id]} verdict body]
+  (let [w (wf/get-workflow c id)
+        role (get-in team-spec [:states (:state w) :role])
+        agent (log/agent-row c (bindings role))]
+    (wf/yield! c agent {:workflow id :verdict verdict :body body})))
+
+(defn- turn-for [c agent-id]
+  (last (filter #(= "turn" (:kind %)) (log/inbox c (log/agent-row c agent-id) 500))))
+
+(deftest team-solve-handoffs-are-filtered
+  (let [{:keys [c bindings w] :as team} (team-setup)]
+    (is (= "active" (:status w)))
+    (is (= (bindings :planner) (:turn_of w)))
+    (yield-as! team "planned" "PLAN-BODY")
+    (yield-as! team "proposed" "A-PROPOSAL")
+    (let [b-turn (turn-for c (bindings :ideator-b))]
+      (is (re-find #"PLAN-BODY" (:body b-turn)) "ideator B still sees the plan")
+      (is (not (re-find #"A-PROPOSAL" (:body b-turn))) "but not ideator A's proposal"))
+    (yield-as! team "proposed" "B-PROPOSAL")
+    (let [s-turn (turn-for c (bindings :solver))]
+      (is (re-find #"PLAN-BODY" (:body s-turn)))
+      (is (re-find #"A-PROPOSAL" (:body s-turn)))
+      (is (re-find #"B-PROPOSAL" (:body s-turn))))
+    (yield-as! team "solved" "SOLVER-WORK")
+    (let [t-turn (turn-for c (bindings :tester))]
+      (is (re-find #"PLAN-BODY" (:body t-turn)))
+      (is (not (re-find #"A-PROPOSAL" (:body t-turn)))))
+    (yield-as! team "passed" "CHECK-OUTPUT")
+    (yield-as! team "approved" "REVIEWER-REASONING")
+    (let [j-turn (turn-for c (bindings :judge))]
+      (is (re-find #"SOLVER-WORK" (:body j-turn)))
+      (is (re-find #"CHECK-OUTPUT" (:body j-turn)))
+      (is (not (re-find #"REVIEWER-REASONING" (:body j-turn)))
+          "the judge gets no reviewer reasoning")
+      (is (not (re-find #"call `history`" (:body j-turn)))))))
+
+(deftest team-solve-failed-check-and-verify-keep-work-open
+  (let [{:keys [c bindings id] :as team} (team-setup)]
+    (yield-as! team "planned" "PLAN-BODY")
+    (yield-as! team "proposed" "A-PROPOSAL")
+    (yield-as! team "proposed" "B-PROPOSAL")
+    (yield-as! team "solved" "SOLVER-WORK")
+    (let [w (yield-as! team "failed" "CHECK-FAILED")]
+      (is (= "review-failed" (:state w)))
+      (is (= (bindings :reviewer) (:turn_of w)))
+      (is (= ["changes"] (:verdicts w))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"accepts changes"
+                          (yield-as! team "approved" "SHOULD-NOT-APPROVE")))
+    (let [w (yield-as! team "changes" "FIX-IT")]
+      (is (= "repair" (:state w)))
+      (is (= (bindings :repairer) (:turn_of w))))
+    (let [r-turn (turn-for c (bindings :repairer))]
+      (is (re-find #"FIX-IT" (:body r-turn)))
+      (is (not (re-find #"change nothing" (:body r-turn)))))
+    (yield-as! team "repaired" "REPAIRED")
+    (yield-as! team "passed" "CHECK-PASSED")
+    (yield-as! team "approved" "LOOKS-GOOD")
+    (let [w (yield-as! team "fail" "JUDGE-FINDINGS")]
+      (is (= "repair" (:state w)))
+      (is (= (bindings :repairer) (:turn_of w))))
+    (let [r-turn (turn-for c (bindings :repairer))]
+      (is (re-find #"JUDGE-FINDINGS" (:body r-turn)))
+      (is (not (re-find #"change nothing" (:body r-turn)))))
+    (yield-as! team "repaired" "REPAIRED-2")
+    (yield-as! team "passed" "CHECK-PASSED-2")
+    (yield-as! team "approved" "LOOKS-GOOD-2")
+    (yield-as! team "pass" "JUDGE-PASS")
+    (let [w (wf/get-workflow c id)]
+      (is (= :verify (:state w)))
+      (is (= (bindings :tester) (:turn_of (wf/summary w)))))
+    (let [w (yield-as! team "failed" "FINAL-CHECK-FAILED")]
+      (is (= "repair" (:state w)))
+      (is (= "active" (:status w)))
+      (is (not= "done" (:status w))))
+    (yield-as! team "repaired" "REPAIRED-3")
+    (yield-as! team "passed" "CHECK-PASSED-3")
+    (yield-as! team "approved" "LOOKS-GOOD-3")
+    (yield-as! team "pass" "JUDGE-PASS-3")
+    (let [w (yield-as! team "passed" "FINAL-CHECK-PASSED")]
+      (is (= "done" (:status w))))))
+
+(deftest team-solve-needs-a-separate-agent-per-role
+  (let [c (db/open! ":memory:")
+        a (log/join! c {:id "a"})]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"separate agent per role"
+                          (wf/start! c a {:spec "team-solve" :goal "g"
+                                          :bindings {"planner" "a" "ideator-a" "a"}})))
+    (let [w (wf/start! c a {:spec "team-solve" :goal "g" :role "planner"})]
+      (is (= "forming" (:status w)))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"separate agent per role"
+                            (wf/join! c a {:workflow (:id w) :role "solver"}))))))
 
 (deftest forming-workflow-waits-for-all-roles
   (let [c (db/open! ":memory:")

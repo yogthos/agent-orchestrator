@@ -37,11 +37,21 @@ jolt test
   memdoor's team-solve. The planner settles Deliverable, Check, Scope and Done
   when; ideator-a and ideator-b propose two approaches independently; the
   solver does the work; the tester runs the Check and Scope report; the
-  reviewer approves or sends it to a fresh repairer; repair runs the tester and
-  reviewer again; and a fresh judge, seeing the task and change only, has the
-  last word (`pass` ends the workflow, `fail` loops back to repair). Gates halt
-  the workflow after four review rounds without approval, two judge failures,
-  or 60 steps. Roles are bound to agents but several roles may share an agent.
+  reviewer approves or sends it to a fresh repairer; a failed Check or Scope
+  report goes to the reviewer for repair instructions; repair runs the tester
+  and reviewer again; and a fresh judge, seeing the plan, work and Check output
+  without the reviewer's reasoning, has the last word. Judge `pass` goes to a
+  final tester verification (`verify`) before the workflow can finish, and
+  judge `fail` or verification `fail` loops back to repair.
+  Team-solve sets `:distinct_agents true`: every role needs its own agent, so
+  one agent cannot fill two roles. Its states use `:sees` to limit handoffs:
+  ideator-b sees only the plan (not ideator-a's proposal), the solver sees the
+  plan and both proposals, and the judge sees the plan, work and Check output
+  (not reviewer findings). The server can enforce distinct bindings and
+  filtered handoffs, but starting one fresh harness session per role is up to
+  whoever starts the team. Gates halt the workflow after four review rounds
+  without approval, four failed-Check repair rounds, two judge failures, or 60
+  steps.
 
 ## Tools
 
@@ -221,8 +231,11 @@ Team-solve can be started before every agent is present:
    turn, and so on in the team-solve loop until the judge yields `pass` or a
    gate halts the run for a human.
 
-Each role's turn includes its prompt, the previous turn's verdict and body,
-and live claims. An agent can recover earlier handoffs with
+Each role's turn includes its prompt, its state's selected context (with
+`:sees`, the earlier verdicts from the named states; otherwise the previous
+turn's verdict and body), and live claims. Team-solve's `:sees` handoffs omit
+the `history` hint, so ideator-b and the judge do not receive peer reasoning
+in their turn. An agent can recover the shared record with
 `history(workflow: "<workflow id>", kind: ["verdict"])`.
 
 ### From a shell

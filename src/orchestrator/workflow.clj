@@ -34,12 +34,14 @@
       (when (str/blank? (str name)) ["spec needs a :name"])
       (when-not (map? roles) ["spec needs a :roles map"])
       (when-not (state-ids start) [(str ":start " start " is not a state")])
-      (for [[sid {:keys [role on]}] states
+      (for [[sid {:keys [role on sees]}] states
             problem (concat
                      (when-not (contains? roles role) [(str "state " sid " has unknown role " role)])
                      (when (empty? on) [(str "state " sid " has no :on verdicts")])
                      (for [[v target] on :when (not (target-ok? target))]
-                       (str "state " sid " verdict " v " goes to unknown state " target)))]
+                       (str "state " sid " verdict " v " goes to unknown state " target))
+                     (for [seen (or sees []) :when (not (state-ids seen))]
+                       (str "state " sid " sees unknown state " seen)))]
         problem)
       (for [{:keys [go in]} gates
             problem (concat (when-not (target-ok? go) [(str "gate goes to unknown state " go)])
@@ -174,17 +176,44 @@
                            ", until " expires_at ")\n")))
          "\n")))
 
-(defn- turn-text [spec wf state from verdict body held]
-  (let [{:keys [role prompt on]} (get-in spec [:states state])
-        agent (get-in wf [:bindings role])]
+(defn- handoff-event-text
+  "One earlier verdict, rendered for a state whose :sees names its sources."
+  [spec {:keys [from body data]}]
+  (let [st (keyword (:state data))
+        role (get-in spec [:states st :role])]
+    (str "From " (or from "?")
+         (when role (str " (" (name role) ", " (name st) ")"))
+         (when-let [v (:verdict data)] (str " [" v "]")) ":\n"
+         (if (str/blank? body) "(no message)" body) "\n\n")))
+
+(defn- selected-handoff
+  "Verdict bodies from the states `state-id` names in :sees, oldest first.
+  States without :sees keep the default previous-turn handoff and the
+  history hint; states with :sees get only their named context and no hint,
+  so blind roles (ideator-b, the judge) never receive a peer's reasoning."
+  [conn spec wf state-id]
+  (let [{:keys [sees] :as st} (get-in spec [:states state-id])]
+    (when (contains? st :sees)
+      (let [ids (set sees)
+            events (filter #(contains? ids (keyword (get-in % [:data :state])))
+                           (log/history conn {:workflow (:id wf) :kind "verdict" :limit 500}))]
+        (apply str (map #(handoff-event-text spec %) events))))))
+
+(defn- turn-text [conn spec wf state from verdict body held]
+  (let [{:keys [role prompt on] :as st} (get-in spec [:states state])
+        agent (get-in wf [:bindings role])
+        sees? (contains? st :sees)
+        selected (when sees? (selected-handoff conn spec wf state))]
     (str "Your turn in workflow " (:id wf) " (" (:spec wf) "), state `" (name state)
          "`, as " (name role) ".\n"
          "Goal: " (:goal wf) "\n\n"
          prompt "\n\n"
-         (when from
+         (when (and sees? (seq selected))
+           (str "Earlier turns selected by the workflow:\n\n" selected))
+         (when (and (not sees?) from)
            (str "From " from (when verdict (str " (" (name verdict) ")")) ":\n"
                 (if (str/blank? body) "(no message)" body) "\n\n"))
-         (when (pos? (get-in wf [:ledger :steps] 0))
+         (when (and (not sees?) (pos? (get-in wf [:ledger :steps] 0)))
            (str "Earlier turns (specs, reviews, answers): call `history` with workflow \""
                 (:id wf) "\" and kind [\"verdict\"].\n"))
          (claims-note held agent)
@@ -197,7 +226,7 @@
     (log/append! conn {:channel (:channel wf) :kind "turn" :from from
                        :to agent :to-role (when-not agent (name role))
                        :subject (str "Your turn: " (:id wf) " / " (name state))
-                       :body (turn-text spec wf state from verdict body
+                       :body (turn-text conn spec wf state from verdict body
                                         (claims/active conn (:channel wf)))
                        :workflow (:id wf)
                        :data {:workflow (:id wf) :state (name state) :role (name role)
@@ -214,6 +243,18 @@
 (defn- normalize-bindings [bindings]
   (into {} (for [[role id] (or bindings {})]
              [(keyword (name role)) (str id)])))
+
+(defn- check-distinct-bindings!
+  "When a spec sets :distinct_agents, each role needs its own agent."
+  [s bindings]
+  (when (:distinct_agents s)
+    (let [shared (for [[id pairs] (group-by val bindings)
+                       :when (> (count pairs) 1)]
+                   (str id " (" (str/join ", " (map (comp name first) pairs)) ")"))]
+      (when (seq shared)
+        (throw (ex-info (str "workflow " (:name s) " needs a separate agent per role; "
+                             "one agent fills more than one role: " (str/join "; " shared))
+                        {:code "distinct_agents"}))))))
 
 (defn start!
   "Start spec `spec-name` toward `goal`. `bindings` maps role -> agent id;
@@ -242,6 +283,7 @@
         missing (vec (sort (map name (remove #(contains? bound %) (keys (:roles s))))))
         status (if (seq missing) "forming" "active")]
     (when (str/blank? goal) (throw (ex-info "a workflow needs a goal" {:code "bad_request"})))
+    (check-distinct-bindings! s bound)
     (doseq [[role id] bound :when (not (log/agent-row conn id))]
       (throw (ex-info (str "agent " id " (for " (name role) ") hasn't joined") {:code "not_found"})))
     (let [id (new-id (:name s))
@@ -304,6 +346,7 @@
 
                      :else
                      (let [bound (assoc (:bindings wf) role-kw agent-id)
+                           _ (check-distinct-bindings! s bound)
                            missing (vec (sort (map name (remove #(contains? bound %) (keys (:roles s))))))
                            active? (empty? missing)
                            status (if active? "active" "forming")
@@ -398,6 +441,7 @@
 
       "rebind"
       (let [merged (merge (:bindings wf) (normalize-bindings bindings))
+            _ (check-distinct-bindings! s merged)
             missing (vec (sort (map name (remove #(contains? merged %) (keys (:roles s))))))
             active? (and (= "forming" (:status wf)) (empty? missing))
             status (if active? "active" (:status wf))]
