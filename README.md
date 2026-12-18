@@ -33,12 +33,22 @@ jolt test
   implements it. The architect then reviews and approves (next spec), asks for
   `changes`, or marks the work `done`. The implementer can yield `question`,
   which goes to the architect. Four `changes` in a row halts the workflow.
+- **team-solve** (built in): a team of fresh-context roles modelled on
+  memdoor's team-solve. The planner settles Deliverable, Check, Scope and Done
+  when; ideator-a and ideator-b propose two approaches independently; the
+  solver does the work; the tester runs the Check and Scope report; the
+  reviewer approves or sends it to a fresh repairer; repair runs the tester and
+  reviewer again; and a fresh judge, seeing the task and change only, has the
+  last word (`pass` ends the workflow, `fail` loops back to repair). Gates halt
+  the workflow after four review rounds without approval, two judge failures,
+  or 60 steps. Roles are bound to agents but several roles may share an agent.
 
 ## Tools
 
 `join`, `roster`, `send`, `inbox`, `ack`, `wait`, `history`, `thread`,
 `claim`, `release`, `claims`, `task_create`, `task_update`, `tasks`,
-`workflow_start`, `yield`, `workflow_status`, `workflow_control`.
+`workflow_start`, `workflow_join`, `yield`, `workflow_status`,
+`workflow_control`.
 
 ## Being woken without polling
 
@@ -178,6 +188,42 @@ workflow_start(spec: "spec-review", goal: "Add --json output to the report comma
 
 Roles are filled from agents that joined with `AO_ROLE=architect` and
 `AO_ROLE=implementer`, or passed explicitly as `bindings`.
+
+### Starting a team-solve session
+
+Team-solve can be started before every agent is present:
+
+1. The first agent starts the session and takes its own role, for example the
+   planner:
+
+   ```
+   workflow_start(spec: "team-solve", goal: "Fix the failing parser test; go test ./... must pass",
+                  role: "planner")
+   ```
+
+   If any roles are missing, the result is a workflow in status `forming`,
+   with the workflow `id`, `missing_roles` and the description of every role.
+2. The first agent writes down the workflow `id` and gives it to every other
+   agent, along with the role it should take (`ideator-a`, `ideator-b`,
+   `solver`, `tester`, `reviewer`, `repairer`, `judge`).
+3. Each other agent joins that session with its id and role:
+
+   ```
+   workflow_join(workflow: "<workflow id>", role: "solver")
+   ```
+
+   `workflow_status` with the id shows who has joined and what is still
+   missing. A supervisor can also fill roles with `workflow_control` action
+   `rebind`.
+4. Once the last role joins, the workflow becomes `active` and the first
+   role's agent gets a `turn`. That agent does its step and calls
+   `yield(workflow, verdict, body)`; the next role's agent gets the next
+   turn, and so on in the team-solve loop until the judge yields `pass` or a
+   gate halts the run for a human.
+
+Each role's turn includes its prompt, the previous turn's verdict and body,
+and live claims. An agent can recover earlier handoffs with
+`history(workflow: "<workflow id>", kind: ["verdict"])`.
 
 ### From a shell
 

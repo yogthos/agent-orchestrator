@@ -128,9 +128,11 @@
   ["note" "verdict" "claim" "release" "workflow" "task"])
 
 (defn- visible-clause
-  "SQL and params for 'events this agent should see', not counting its own."
+  "SQL and params for 'events this agent should see', not counting its own
+  mail. A workflow `turn` is a server handoff and is visible even when the
+  same agent plays both roles."
   [{:keys [id channel role]}]
-  [(str "from_agent IS NOT ? AND (to_agent = ?"
+  [(str "(from_agent IS NOT ? OR kind = 'turn') AND (to_agent = ?"
         " OR (to_agent IS NULL AND channel = ? AND (to_role IS NULL OR to_role = ?)"
         " AND kind NOT IN " (db/in-clause (count quiet-kinds)) "))")
    (into [id id channel (or role "")] quiet-kinds)])

@@ -30,6 +30,7 @@
 - You are identified by AO_AGENT; `join` sets or changes your id/role/channel.
 - New messages, workflow turns and task changes addressed to you may be pushed into your session. Otherwise check `inbox`, or `wait` when idle.
 - Reading is not acknowledging: after handling events, `ack` them (or inbox with ack=true).
+- Starting a workflow with several agents: the first agent calls `workflow_start` (optionally with its own `role`) and shares the returned workflow id; every other agent calls `workflow_join` with that id and its role. The workflow starts once every role is bound.
 - In a workflow, act only on your turn. Finish it with `yield` (workflow id + one of the listed verdicts) and put everything the next agent needs in its body.
 - Use `claim` before editing shared files another agent may touch; `release` after.
 - `history` searches the shared log; use it to recover context instead of asking again.

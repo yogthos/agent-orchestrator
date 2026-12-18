@@ -112,12 +112,19 @@
     :inputSchema (obj {:status (d s "Filter by status.") :assignee (d s "Filter by assignee.")})}
 
    {:name "workflow_start"
-    :description "Start a gated workflow between agents. The built-in 'spec-review' has an architect (writes specs, reviews) and an implementer. Each state belongs to one role; the agent bound to it gets a `turn` event and hands over with `yield`."
-    :inputSchema (obj {:spec (d s "Workflow spec name, e.g. 'spec-review'. `workflow_status` with no id lists them.")
+    :description "Start a gated workflow between agents. Built in: 'spec-review' (architect + implementer) and 'team-solve' (planner, ideator-a, ideator-b, solver, tester, reviewer, repairer, judge). If every role is bound it starts at once and announces the first turn; otherwise it returns a workflow id in status 'forming' that other agents join with `workflow_join`. Each state belongs to one role; the agent bound to it gets a `turn` event and hands over with `yield`."
+    :inputSchema (obj {:spec (d s "Workflow spec name, e.g. 'spec-review' or 'team-solve'. `workflow_status` with no id lists them.")
                        :goal (d s "What the workflow is for.")
+                       :role (d s "Optional role the calling agent takes in the workflow.")
                        :bindings (d {:type "object" :additionalProperties s}
-                                    "Role -> agent id. Roles left out are filled by agents that joined with that role.")}
+                                    "Role -> agent id. Roles left out are filled by agents that joined with that role or added later with `workflow_join`.")}
                       "spec" "goal")}
+
+   {:name "workflow_join"
+    :description "Join a forming workflow as a role. The first agent starts the workflow and shares its id; each other agent calls this with the id and the role it was given. When the last role joins, the workflow becomes active and the first turn is announced."
+    :inputSchema (obj {:workflow (d s "Workflow id.")
+                       :role (d s "Role to take, e.g. 'planner', 'solver', 'reviewer'.")}
+                      "workflow" "role")}
 
    {:name "yield"
     :description "Finish your turn in a workflow with a verdict (one the current state accepts, listed in your turn message) and a message for the next agent. Put everything they need in `body`: the spec, the review, the summary of changes."
@@ -127,7 +134,7 @@
                       "workflow" "verdict")}
 
    {:name "workflow_status"
-    :description "A workflow's state and whose turn it is; with no id, active workflows in your channel and available specs."
+    :description "A workflow's state and whose turn it is; with no id, active and forming workflows in your channel and available specs."
     :inputSchema (obj {:id (d s "Workflow id.")})}
 
    {:name "workflow_control"
@@ -167,6 +174,9 @@
 (defn- active-workflows [conn channel]
   (mapv workflow/summary (workflow/list-workflows conn {:channel channel :status "active"})))
 
+(defn- forming-workflows [conn channel]
+  (mapv workflow/summary (workflow/list-workflows conn {:channel channel :status "forming"})))
+
 (defmulti call (fn [_ctx tool _args] tool))
 
 (defmethod call :default [_ tool _] (fail "unknown_tool" (str "no tool " tool)))
@@ -178,12 +188,14 @@
       (reset! agent-id id)
       (when on-join (on-join row))
       {:agent row :unread (count (log/inbox conn row 500))
-       :active_workflows (active-workflows conn (:channel row))})))
+       :active_workflows (active-workflows conn (:channel row))
+       :forming_workflows (forming-workflows conn (:channel row))})))
 
 (defmethod call "roster" [{:keys [conn] :as ctx} _ {:keys [channel]}]
   (let [channel (or channel (:channel (me ctx)))]
     {:agents (log/roster conn channel)
-     :active_workflows (active-workflows conn channel)}))
+     :active_workflows (active-workflows conn channel)
+     :forming_workflows (forming-workflows conn channel)}))
 
 (defmethod call "send" [{:keys [conn] :as ctx} _ {:keys [to body subject reply_to kind request_id]}]
   (let [agent (me ctx)
@@ -273,6 +285,9 @@
 (defmethod call "workflow_start" [{:keys [conn] :as ctx} _ args]
   {:workflow (workflow/start! conn (me ctx) args)})
 
+(defmethod call "workflow_join" [{:keys [conn] :as ctx} _ args]
+  {:workflow (workflow/join! conn (me ctx) args)})
+
 (defmethod call "yield" [{:keys [conn] :as ctx} _ args]
   {:workflow (workflow/yield! conn (me ctx) args)})
 
@@ -282,6 +297,7 @@
       {:workflow (workflow/summary (or (workflow/get-workflow conn id)
                                        (fail "not_found" (str "no workflow " id))))}
       {:active (active-workflows conn (:channel agent))
+       :forming (forming-workflows conn (:channel agent))
        :recent (mapv workflow/summary (take 10 (workflow/list-workflows conn {:channel (:channel agent)})))
        :specs (workflow/available)})))
 

@@ -51,7 +51,7 @@
                (str (System/getProperty "user.home") "/.agent-orchestrator"))
            "workflows"))
 
-(def builtin ["spec-review"])
+(def builtin ["spec-review" "team-solve"])
 
 (defn load-spec
   "The spec named `spec-name`: ~/.agent-orchestrator/workflows/<name>.edn wins
@@ -145,16 +145,22 @@
   (str spec-name "-" (subs (str/replace (str (random-uuid)) "-" "") 0 6)))
 
 (defn summary
-  "What an agent is told about a workflow."
+  "What an agent is told about a workflow. A forming workflow names the roles
+  still missing and describes every role so the starter can hand them out."
   [{:keys [id spec goal state status bindings ledger]}]
   (let [s (try (load-spec spec) (catch Throwable _ nil))
-        st (get-in s [:states state])]
+        st (get-in s [:states state])
+        missing (when (and s (= "forming" status))
+                  (vec (sort (map name (remove #(contains? bindings %) (keys (:roles s)))))))]
     (cond-> {:id id :spec spec :goal goal :state (name state) :status status
              :bindings bindings :steps (:steps ledger)}
       (and st (= "active" status))
       (assoc :turn_of (get bindings (:role st))
              :role (name (:role st))
-             :verdicts (mapv name (keys (:on st)))))))
+             :verdicts (mapv name (keys (:on st))))
+      (= "forming" status)
+      (assoc :missing_roles missing
+             :roles (into {} (for [[k v] (:roles s)] [(name k) v]))))))
 
 (defn- claims-note
   "Live claims held by agents other than `agent` in the channel, as a line
@@ -205,45 +211,123 @@
                        :workflow (:id wf)
                        :data {:workflow (:id wf) :status status}})))
 
+(defn- normalize-bindings [bindings]
+  (into {} (for [[role id] (or bindings {})]
+             [(keyword (name role)) (str id)])))
+
 (defn start!
   "Start spec `spec-name` toward `goal`. `bindings` maps role -> agent id;
   roles left out are filled from agents in the channel that joined with that
-  role. Appends the first turn."
-  [conn agent {:keys [spec goal bindings]}]
+  role, or by `role` binding the calling agent. When every role is bound the
+  workflow is `active` and its first turn is announced; otherwise it is
+  `forming`, waiting for the missing roles to call `join!` with its id."
+  [conn agent {:keys [spec goal bindings role]}]
   (let [s (load-spec spec)
         channel (:channel agent)
+        given (normalize-bindings bindings)
+        caller-role (when (and role (not (str/blank? (str role)))) (keyword (str/trim (str role))))
+        _ (when (and caller-role (not (contains? (:roles s) caller-role)))
+            (throw (ex-info (str "unknown role " (name caller-role) " in " (:name s))
+                            {:code "bad_request"})))
+        _ (when (and caller-role (given caller-role) (not= (given caller-role) (:id agent)))
+            (throw (ex-info (str "role " (name caller-role) " is already bound to " (given caller-role))
+                            {:code "role_taken"})))
+        given (cond-> given caller-role (assoc caller-role (:id agent)))
         bound (into {}
                     (for [role (keys (:roles s))
-                          :let [given (get bindings role (get bindings (name role)))
-                                found (when-not given (:id (first (log/agents-with-role conn channel (name role)))))]
-                          :when (or given found)]
-                      [role (or given found)]))
-        missing (remove bound (keys (:roles s)))]
+                          :let [assigned (get given role)
+                                found (when-not assigned (:id (first (log/agents-with-role conn channel (name role)))))]
+                          :when (or assigned found)]
+                      [role (or assigned found)]))
+        missing (vec (sort (map name (remove #(contains? bound %) (keys (:roles s))))))
+        status (if (seq missing) "forming" "active")]
     (when (str/blank? goal) (throw (ex-info "a workflow needs a goal" {:code "bad_request"})))
-    (when (seq missing)
-      (throw (ex-info (str "no agent for role(s) " (str/join ", " (map name missing))
-                           "; pass bindings or have an agent join with that role")
-                      {:code "unbound_roles"})))
     (doseq [[role id] bound :when (not (log/agent-row conn id))]
       (throw (ex-info (str "agent " id " (for " (name role) ") hasn't joined") {:code "not_found"})))
     (let [id (new-id (:name s))
           now (db/now)
           wf {:id id :channel channel :spec (:name s) :goal goal :state (:start s)
-              :status "active" :bindings bound :ledger empty-ledger}]
+              :status status :bindings bound :ledger empty-ledger}]
       (db/atomic conn
                  (fn []
                    (db/execute! conn ["INSERT INTO workflows
                                          (id, channel, spec, goal, state, status, bindings, ledger,
                                           created_by, created_at, updated_at)
-                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)"
-                                      id channel (:name s) goal (name (:start s))
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                                      id channel (:name s) goal (name (:start s)) status
                                       (json/write-str bound) (json/write-str empty-ledger)
                                       (:id agent) now now])
                    (log/append! conn {:channel channel :kind "workflow" :from (:id agent)
-                                      :subject (str "Started " id) :body goal :workflow id
-                                      :data {:workflow id :status "started" :bindings bound}})
-                   (announce-turn! conn s wf (:start s) (:id agent) nil nil)))
+                                      :subject (str (if (= "forming" status) "Forming " "Started ") id)
+                                      :body (if (= "forming" status)
+                                              (str goal "\n\nWaiting for roles: " (str/join ", " missing))
+                                              goal)
+                                      :workflow id
+                                      :data (cond-> {:workflow id :status status :bindings bound}
+                                              (seq missing) (assoc :missing_roles missing))})
+                   (when (= "active" status)
+                     (announce-turn! conn s wf (:start s) nil nil nil))))
       (summary (get-workflow conn id)))))
+
+(defn join!
+  "An agent joins the forming workflow `workflow` as `role`. When the last
+  role is bound the workflow becomes active and the first turn is announced.
+  Rejoining a role already bound to the same agent is a no-op."
+  [conn agent {:keys [workflow role]}]
+  (let [agent-id (:id agent)
+        role-name (str/trim (str role))
+        role-kw (keyword role-name)]
+    (when (str/blank? role-name)
+      (throw (ex-info "join needs a role" {:code "bad_request"})))
+    (db/atomic conn
+               (fn []
+                 (let [wf (or (get-workflow conn workflow)
+                              (throw (ex-info (str "no workflow " workflow) {:code "not_found"})))
+                       s (load-spec (:spec wf))
+                       current (get-in wf [:bindings role-kw])]
+                   (when-not (contains? (:roles s) role-kw)
+                     (throw (ex-info (str "unknown role " role-name " in " (:spec wf)
+                                          "; roles: " (str/join ", " (map name (keys (:roles s)))))
+                                     {:code "bad_request"})))
+                   (cond
+                     (= current agent-id)
+                     (summary wf)
+
+                     current
+                     (throw (ex-info (str "role " role-name " is already bound to " current)
+                                     {:code "role_taken"}))
+
+                     (not= "forming" (:status wf))
+                     (throw (ex-info (str "workflow " workflow " is " (:status wf)
+                                          ", not waiting for agents to join")
+                                     {:code "conflict"}))
+
+                     :else
+                     (let [bound (assoc (:bindings wf) role-kw agent-id)
+                           missing (vec (sort (map name (remove #(contains? bound %) (keys (:roles s))))))
+                           active? (empty? missing)
+                           status (if active? "active" "forming")
+                           now (db/now)]
+                       (db/execute! conn ["UPDATE workflows SET bindings = ?, status = ?, updated_at = ?
+                                           WHERE id = ? AND status = 'forming'"
+                                          (json/write-str bound) status now (:id wf)])
+                       (when (zero? (db/change-count conn))
+                         (throw (ex-info "the workflow moved while you were joining" {:code "conflict"})))
+                       (log/append! conn {:channel (:channel wf) :kind "workflow" :from agent-id
+                                          :subject (str (if active? "All roles joined: " "Joined ") (:id wf)
+                                                        " as " role-name)
+                                          :body (if active?
+                                                  (str "All roles have joined; workflow " (:id wf) " is active.")
+                                                  (str "Waiting for roles: " (str/join ", " missing)))
+                                          :workflow (:id wf)
+                                          :data (cond-> {:workflow (:id wf) :joined role-name
+                                                         :agent agent-id :bindings bound
+                                                         :status status}
+                                                  (seq missing) (assoc :missing_roles missing))})
+                       (when active?
+                         (announce-turn! conn s (assoc wf :bindings bound :status "active")
+                                         (:start s) nil nil nil))
+                       (summary (get-workflow conn workflow)))))))))
 
 (defn yield!
   "The acting agent finishes its turn with `verdict` and a message `body`."
@@ -300,19 +384,29 @@
           (announce-end! conn wf (:id agent) "stopped" note))
 
       "resume"
-      (let [at (if state (keyword state) (:state wf))]
+      (let [at (if state (keyword state) (:state wf))
+            missing (vec (sort (map name (remove #(contains? (:bindings wf) %) (keys (:roles s))))))]
         (when-not (get-in s [:states at])
           (throw (ex-info (str "no state " (name at) " in " (:spec wf)) {:code "bad_request"})))
+        (when (seq missing)
+          (throw (ex-info (str "workflow " (:id wf) " is still missing role(s) "
+                               (str/join ", " missing))
+                          {:code "unbound_roles"})))
         (db/execute! conn ["UPDATE workflows SET status = 'active', state = ?, updated_at = ? WHERE id = ?"
                            (name at) (db/now) (:id wf)])
         (announce-turn! conn s (get-workflow conn workflow) at (:id agent) nil note))
 
       "rebind"
-      (let [merged (merge (:bindings wf)
-                          (into {} (for [[k v] bindings] [(keyword (name k)) v])))]
-        (db/execute! conn ["UPDATE workflows SET bindings = ?, updated_at = ? WHERE id = ?"
-                           (json/write-str merged) (db/now) (:id wf)])
-        (when (= "active" (:status wf))
+      (let [merged (merge (:bindings wf) (normalize-bindings bindings))
+            missing (vec (sort (map name (remove #(contains? merged %) (keys (:roles s))))))
+            active? (and (= "forming" (:status wf)) (empty? missing))
+            status (if active? "active" (:status wf))]
+        (db/execute! conn ["UPDATE workflows SET bindings = ?, status = ?, updated_at = ? WHERE id = ?"
+                           (json/write-str merged) status (db/now) (:id wf)])
+        (cond
+          active? (announce-turn! conn s (assoc wf :bindings merged :status "active")
+                                  (:start s) nil nil note)
+          (= "active" (:status wf))
           (announce-turn! conn s (get-workflow conn workflow) (:state wf) (:id agent) nil note)))
 
       (throw (ex-info "action must be stop, resume or rebind" {:code "bad_request"})))

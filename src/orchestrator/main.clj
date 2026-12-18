@@ -151,7 +151,11 @@
     (println (str id " [" channel "] " (or role "-") " " (or harness "") " last seen " last_seen)))
   (doseq [w (workflow/list-workflows conn {:status "active"})
           :let [s (workflow/summary w)]]
-    (println (str "workflow " (:id s) " " (:state s) " turn of " (:turn_of s) ": " (:goal s)))))
+    (println (str "workflow " (:id s) " " (:state s) " turn of " (:turn_of s) ": " (:goal s))))
+  (doseq [w (workflow/list-workflows conn {:status "forming"})
+          :let [s (workflow/summary w)]]
+    (println (str "workflow " (:id s) " forming, waiting for "
+                  (str/join ", " (:missing_roles s)) ": " (:goal s)))))
 
 (defn- run-call
   "Any tool, from a shell: what the MCP server would answer, as JSON."

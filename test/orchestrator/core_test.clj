@@ -117,6 +117,119 @@
   (is (empty? (wf/validate spec)))
   (is (seq (wf/validate (assoc-in spec [:states :spec :on :ready] :nowhere)))))
 
+(def team-spec (wf/load-spec "team-solve"))
+
+(deftest team-solve-has-memdoor-roles-and-sequence
+  (is (empty? (wf/validate team-spec)))
+  (is (= #{:planner :ideator-a :ideator-b :solver :tester :reviewer :repairer :judge}
+         (set (keys (:roles team-spec)))))
+  (let [next-state (fn [state verdict]
+                     (:to (wf/step team-spec state wf/empty-ledger verdict)))]
+    (is (= :ideate-a (next-state :plan :planned)))
+    (is (= :ideate-b (next-state :ideate-a :proposed)))
+    (is (= :solve (next-state :ideate-b :proposed)))
+    (is (= :test (next-state :solve :solved)))
+    (is (= :review (next-state :test :passed)))
+    (is (= :review (next-state :test :failed)))
+    (is (= :repair (next-state :review :changes)))
+    (is (= :test (next-state :repair :repaired)))
+    (is (= :judge (next-state :review :approved)))
+    (is (= :end (next-state :judge :pass)))
+    (is (= :repair (next-state :judge :fail)))))
+
+(deftest team-solve-gates-loop-boundaries
+  (testing "four `changes` in a row from review halt"
+    (let [run (reduce (fn [{:keys [ledger]} [state v]]
+                        (wf/step team-spec state ledger v))
+                      {:ledger wf/empty-ledger}
+                      [[:review :changes] [:repair :repaired] [:test :passed]
+                       [:review :changes] [:repair :repaired] [:test :passed]
+                       [:review :changes] [:repair :repaired] [:test :passed]
+                       [:review :changes]])]
+      (is (= :halt (:to run)))
+      (is (:gate run))))
+  (testing "two judge failures in a row halt"
+    (let [cycle [[:judge :fail] [:repair :repaired] [:test :passed] [:review :approved]]
+          run (loop [steps (concat cycle cycle) ledger wf/empty-ledger result nil]
+                (if (or (empty? steps) (= :halt (:to result)))
+                  result
+                  (let [[state v] (first steps)
+                        r (wf/step team-spec state ledger v)]
+                    (recur (rest steps) (:ledger r) r))))]
+      (is (= :halt (:to run)))
+      (is (:gate run))))
+  (testing "the step budget halts"
+    (is (= :halt (:to (wf/step team-spec :plan (assoc wf/empty-ledger :steps 59) :planned))))))
+
+(deftest forming-workflow-waits-for-all-roles
+  (let [c (db/open! ":memory:")
+        a (log/join! c {:id "a"})
+        b (log/join! c {:id "b"})
+        w (wf/start! c a {:spec "spec-review" :goal "ship it" :role "architect"})
+        id (:id w)]
+    (is (= "forming" (:status w)))
+    (is (= "a" (get-in w [:bindings :architect])))
+    (is (= ["implementer"] (:missing_roles w)))
+    (is (contains? (:roles w) "implementer"))
+    (is (nil? (:turn_of w)))
+    (is (empty? (log/inbox c a)) "no turn is announced until every role has joined")
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown role"
+                          (wf/join! c b {:workflow id :role "nope"})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"already"
+                          (wf/join! c b {:workflow id :role "architect"})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"forming"
+                          (wf/yield! c a {:workflow id :verdict "ready"})))
+    (let [w2 (wf/join! c b {:workflow id :role "implementer"})
+          turn (last (log/inbox c a))]
+      (is (= "active" (:status w2)))
+      (is (= "a" (:turn_of w2)))
+      (is (= "architect" (:role w2)))
+      (is (= "turn" (:kind turn)) "the first role is woken once the last role joins")
+      (is (re-find #"spec-review" (:body turn)))
+      (is (= "active" (:status (wf/join! c b {:workflow id :role "implementer"})))
+          "rejoining the same role is idempotent"))))
+
+(deftest workflow-join-tool
+  (let [c (db/open! ":memory:")
+        _ (log/join! c {:id "a"})
+        _ (log/join! c {:id "b"})
+        ctxa (mcp/context c "a" (fn [_]))
+        ctxb (mcp/context c "b" (fn [_]))
+        start (-> (mcp/call-tool ctxa "workflow_start" {:spec "spec-review" :goal "g" :role "architect"})
+                  :content first :text (json/read-str :key-fn keyword) :workflow)
+        id (:id start)
+        join (-> (mcp/call-tool ctxb "workflow_join" {:workflow id :role "implementer"})
+                 :content first :text (json/read-str :key-fn keyword) :workflow)]
+    (is (= "forming" (:status start)))
+    (is (= "active" (:status join)))
+    (is (= "a" (:turn_of join)))
+    (is (:isError (mcp/call-tool ctxb "workflow_join" {:workflow id :role "architect"})))))
+
+(deftest self-handoff-turn-is-visible
+  (let [c (db/open! ":memory:")
+        a (log/join! c {:id "a"})
+        w (wf/start! c a {:spec "spec-review" :goal "g"
+                          :bindings {"architect" "a" "implementer" "a"}})
+        id (:id w)]
+    (is (= "active" (:status w)))
+    (is (= "turn" (:kind (last (log/inbox c a)))))
+    (log/ack! c "a" (log/max-id c))
+    (wf/yield! c a {:workflow id :verdict "ready" :body "SPEC"})
+    (let [turn (last (log/inbox c a))]
+      (is (= "turn" (:kind turn)))
+      (is (= "implement" (:state (:data turn)))))))
+
+(deftest workflow-control-rebind-completes-forming
+  (let [c (db/open! ":memory:")
+        a (log/join! c {:id "a"})
+        b (log/join! c {:id "b"})
+        w (wf/start! c a {:spec "spec-review" :goal "g" :role "architect"})
+        w2 (wf/control! c a {:workflow (:id w) :action "rebind"
+                             :bindings {"implementer" "b"}})]
+    (is (= "active" (:status w2)))
+    (is (= "a" (:turn_of w2)))
+    (is (= "turn" (:kind (last (log/inbox c a)))))))
+
 (deftest spec-review-round-trip
   (let [[c a b] (fresh)
         w (wf/start! c a {:spec "spec-review" :goal "ship it"})
