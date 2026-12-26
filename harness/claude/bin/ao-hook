@@ -1,38 +1,124 @@
 #!/bin/sh
 # Hook entry point for the agent-orchestrator Claude Code plugin.
-#   ao-hook brief   SessionStart summary of unread events
-#   ao-hook stop    Stop hook: block while it's our turn or direct mail is unread
-#   ao-hook watch   single-instance asyncRewake watcher (exit 2 wakes Claude)
-# The agent id comes from AO_AGENT, else the plugin's `agent` option.
+#   ao-hook brief       SessionStart summary of unread events
+#   ao-hook stop        Stop hook: block for actionable mail while no background work is active
+#   ao-hook watch       single-instance asyncRewake watcher (exit 2 wakes Claude)
+#   ao-hook join        remember a runtime join before the session can continue
+# The initial agent id comes from AO_AGENT, else the plugin's `agent` option.
+# Successful runtime joins are remembered per Claude session in CLAUDE_PLUGIN_DATA.
 AO_AGENT="${AO_AGENT:-${CLAUDE_PLUGIN_OPTION_AGENT:-claude-arch}}"
-export AO_AGENT
+
+resolve_agent() {
+  if [ "$1" = "record" ]; then
+    resolved=$(printf '%s' "$input" | agent-orchestrator hook-agent --agent "$AO_AGENT" --record)
+  else
+    resolved=$(printf '%s' "$input" | agent-orchestrator hook-agent --agent "$AO_AGENT")
+  fi
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  if [ -z "$resolved" ]; then
+    echo "ao-hook: agent-orchestrator returned no agent id" >&2
+    return 1
+  fi
+  AO_AGENT=$resolved
+  export AO_AGENT
+}
+
+hook_session() {
+  printf '%s' "$input" | agent-orchestrator hook-agent --agent "$AO_AGENT" --session
+}
+
+set_lock() {
+  if [ -n "$session_id" ]; then
+    lock="${TMPDIR:-/tmp}/agent-orchestrator-watch-session-$session_id.lock"
+  else
+    lock="${TMPDIR:-/tmp}/agent-orchestrator-watch-$AO_AGENT.lock"
+  fi
+}
+
+stop_watcher() {
+  [ -n "$session_id" ] || return 0
+  set_lock
+  [ -d "$lock" ] || return 0
+  pid=$(cat "$lock/pid" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null
+    n=0
+    while [ -d "$lock" ] && [ "$n" -lt 40 ]; do
+      sleep 0.05
+      n=$((n+1))
+    done
+  fi
+}
+
+watch() {
+  # macOS has no flock: take a mkdir lock, reclaiming it if its holder died.
+  set_lock
+  if ! mkdir "$lock" 2>/dev/null; then
+    pid=$(cat "$lock/pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then exit 0; fi
+    rm -rf "$lock"
+    mkdir "$lock" 2>/dev/null || exit 0
+  fi
+  echo $$ > "$lock/pid"
+  watched=$AO_AGENT
+  agent-orchestrator watch --timeout 3500 &
+  child=$!
+  trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; fi; rm -rf "$lock"' EXIT
+  trap 'exit 0' HUP INT TERM
+  resolve_agent || exit 1
+  [ "$watched" = "$AO_AGENT" ] || exit 0
+  wait "$child"
+  rc=$?
+  child=
+  # Exit 1 means the agent hasn't joined yet; don't surface it as a hook error.
+  if [ "$rc" -eq 2 ]; then
+    resolve_agent || exit 1
+    [ "$watched" = "$AO_AGENT" ] && exit 2
+  fi
+  exit 0
+}
 
 case "$1" in
   brief)
-    # Before the MCP server's first join the agent doesn't exist yet; stay quiet.
-    agent-orchestrator brief 2>/dev/null
+    input=$(cat)
+    resolve_agent || exit 1
+    brief=$(agent-orchestrator brief) || exit 1
+    if [ -n "$brief" ]; then
+      escaped=$(printf '%s' "$brief" | awk '
+        {
+          if (NR > 1) printf "\\n"
+          gsub(/\\/, "\\\\")
+          gsub(/"/, "\\\"")
+          gsub(/\t/, "\\t")
+          gsub(/\r/, "\\r")
+          gsub(/\f/, "\\f")
+          printf "%s", $0
+        }')
+      printf '{"hookSpecificOutput":{"additionalContext":"%s"}}\n' "$escaped"
+    fi
     exit 0 ;;
   stop)
-    agent-orchestrator brief --stop-hook 2>/dev/null
+    input=$(cat)
+    resolve_agent || exit 1
+    decision=$(printf '%s' "$input" | agent-orchestrator brief --stop-hook) || exit 1
+    if [ -n "$decision" ]; then
+      agent-orchestrator brief >&2
+      exit 2
+    fi
     exit 0 ;;
   watch)
-    # macOS has no flock: take a mkdir lock, reclaiming it if its holder died.
-    lock="${TMPDIR:-/tmp}/agent-orchestrator-watch-$AO_AGENT.lock"
-    if ! mkdir "$lock" 2>/dev/null; then
-      pid=$(cat "$lock/pid" 2>/dev/null)
-      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then exit 0; fi
-      rm -rf "$lock"
-      mkdir "$lock" 2>/dev/null || exit 0
-    fi
-    echo $$ > "$lock/pid"
-    trap 'rm -rf "$lock"' EXIT
-    trap 'exit 0' HUP INT TERM
-    agent-orchestrator watch --timeout 3500
-    rc=$?
-    # Exit 1 means the agent hasn't joined yet; don't surface it as a hook error.
-    [ "$rc" -eq 2 ] && exit 2
+    input=$(cat)
+    session_id=$(hook_session) || exit 1
+    resolve_agent || exit 1
+    watch ;;
+  join)
+    input=$(cat)
+    session_id=$(hook_session) || exit 1
+    resolve_agent record || exit 1
+    stop_watcher
     exit 0 ;;
   *)
-    echo "usage: ao-hook brief|stop|watch" >&2
+    echo "usage: ao-hook brief|stop|watch|join" >&2
     exit 1 ;;
 esac

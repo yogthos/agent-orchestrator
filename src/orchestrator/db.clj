@@ -28,8 +28,8 @@
   "Open `path` (a file, or \":memory:\") with WAL and a busy timeout."
   [path]
   (let [conn (jdbc/connection (str "sqlite:" path))]
-    (jdbc/execute! conn "PRAGMA journal_mode = WAL")
     (jdbc/execute! conn "PRAGMA busy_timeout = 5000")
+    (jdbc/execute! conn "PRAGMA journal_mode = WAL")
     conn))
 
 (defn fetch [conn q] (with-conn (jdbc/fetch conn q)))
