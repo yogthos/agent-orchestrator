@@ -12,11 +12,15 @@
                                                 (Claude Code asyncRewake hook, opencode plugin)
     agent-orchestrator brief --agent ID         unread summary for a SessionStart hook
     agent-orchestrator brief --agent ID --stop-hook
-                                                Stop hook: block stopping while it's your turn
-                                                or direct mail is unread
+                                                Stop hook: block for actionable unread mail
+                                                when no background work is active
     agent-orchestrator send --to ID [--from human] [--subject S] TEXT...
     agent-orchestrator history [--limit N] [--query Q] [--workflow W]
     agent-orchestrator roster
+    agent-orchestrator hook-agent --agent DEFAULT [--record] [--session]
+                                                resolve a Claude hook's current agent from stdin;
+                                                --record saves a successful join for its session,
+                                                --session prints its validated session id
     agent-orchestrator call TOOL [JSON-ARGS] [--agent ID]
                                                 call any MCP tool from a shell; prints its JSON
 
@@ -24,6 +28,7 @@
   AO_AGENT / AO_ROLE / AO_CHANNEL / AO_HARNESS (identity for `mcp`; --agent
   defaults to AO_AGENT), AO_PUSH=off to disable channel notifications."
   (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [orchestrator.db :as db]
             [orchestrator.log :as log]
@@ -60,6 +65,35 @@
 (defn- agent-of [conn {:keys [agent]}]
   (let [id (or agent (env "AO_AGENT") (die "pass --agent or set AO_AGENT"))]
     (or (log/agent-row conn id) (die (str "agent " id " has not joined")))))
+
+(defn hook-agent
+  "Resolve the bus id for a Claude hook session, optionally recording a join."
+  [root input default record?]
+  (let [{:keys [session_id tool_input]} (try
+                                          (json/read-str (str input) :key-fn keyword)
+                                          (catch Throwable _ {}))
+        session? (log/valid-id? session_id)
+        file (when (and root session?)
+               (io/file (str root) "session-agents" session_id))
+        saved (when (and file (.isFile file))
+                (let [id (str/trim (slurp file))]
+                  (when (log/valid-id? id) id)))
+        requested (when record? (:agent tool_input))
+        id (or (when (log/valid-id? requested) requested) saved default)]
+    (when (and file record? (log/valid-id? id))
+      (.mkdirs (.getParentFile file))
+      (spit file id))
+    id))
+
+(defn- run-hook-agent [_ {:keys [record agent session]}]
+  (let [default (or agent (env "AO_AGENT") (die "pass --agent or set AO_AGENT"))
+        input (slurp *in*)]
+    (if session
+      (let [id (:session_id (try
+                              (json/read-str input :key-fn keyword)
+                              (catch Throwable _ {})))]
+        (when (log/valid-id? id) (println id)))
+      (println (hook-agent (env "CLAUDE_PLUGIN_DATA") input default (boolean record))))))
 
 (defn- one-line [{:keys [id kind from subject body at]}]
   (let [text (str/replace (str (or subject body)) #"\s+" " ")]
@@ -117,16 +151,23 @@
              (str "\nYour turn in: " (str/join ", " (map #(str (:id %) " (" (:state %) ")") mine))))
            "\nUse the agent-orchestrator `inbox` tool to read them."))))
 
-(defn- run-brief [conn {:keys [stop-hook] :as opts}]
-  (let [agent (agent-of conn opts)]
-    (if stop-hook
-      (let [input (try (json/read-str (slurp *in*) :key-fn keyword) (catch Throwable _ {}))
-            events (log/inbox conn agent 500)
-            pressing (filter #(or (= "turn" (:kind %)) (= (:id agent) (:to %))) events)]
-        ;; stop_hook_active: we already blocked once this stop; let it go.
-        (when (and (seq pressing) (not (:stop_hook_active input)))
-          (println (json/write-str {:decision "block" :reason (brief-text conn agent)}))))
-      (some-> (brief-text conn agent) println))))
+(defn stop-decision
+  "A Stop hook block for actionable unread events, unless background work is active."
+  [conn agent input]
+  (when (and (not (:stop_hook_active input))
+             (empty? (:background_tasks input)))
+    (let [events (log/inbox conn agent 500)
+          pressing (filter #(or (= "turn" (:kind %)) (= (:id agent) (:to %))) events)]
+      (when (seq pressing)
+        (json/write-str {:decision "block" :reason (brief-text conn agent)})))))
+
+(defn- run-brief [conn {:keys [stop-hook agent]}]
+  (let [id (or agent (env "AO_AGENT") (die "pass --agent or set AO_AGENT"))]
+    (when-let [agent-row (log/agent-row conn id)]
+      (if stop-hook
+        (let [input (try (json/read-str (slurp *in*) :key-fn keyword) (catch Throwable _ {}))]
+          (some->> (stop-decision conn agent-row input) println))
+        (some-> (brief-text conn agent-row) println)))))
 
 (defn- run-send [conn {:keys [to from subject args]}]
   (when-not to (die "send needs --to"))
@@ -182,6 +223,7 @@
             "send" run-send
             "history" run-history
             "roster" run-roster
+            "hook-agent" run-hook-agent
             "call" run-call
             (do (println (:doc (meta (find-ns 'orchestrator.main)))) (System/exit (if cmd 1 0))))
         conn (db/open! (db-path))]

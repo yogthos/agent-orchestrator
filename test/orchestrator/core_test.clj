@@ -4,10 +4,12 @@
 
 (ns orchestrator.core-test
   (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [orchestrator.claims :as claims]
             [orchestrator.db :as db]
             [orchestrator.log :as log]
+            [orchestrator.main :as main]
             [orchestrator.mcp :as mcp]
             [orchestrator.search :as search]
             [orchestrator.tasks :as tasks]
@@ -364,6 +366,54 @@
     (Thread/sleep 100)
     (log/append! c {:channel "general" :kind "message" :from "arch" :to "impl" :body "ping"})
     (is (= ["ping"] (map :body (deref waiter 2000 :timeout))))))
+
+(deftest claude-hooks-follow-runtime-join
+  (let [root (io/file (System/getProperty "java.io.tmpdir")
+                      (str "ao-hook-test-" (System/nanoTime)))
+        joined (json/write-str {:session_id "session-holon"
+                                :hook_event_name "PostToolUse"
+                                :tool_name "mcp__plugin_agent-orchestrator_bus__join"
+                                :tool_input {:agent "claude-holon" :role "implementer"}})
+        stop (json/write-str {:session_id "session-holon"
+                              :hook_event_name "Stop"
+                              :stop_hook_active false})
+        other-stop (json/write-str {:session_id "session-architect"
+                                    :hook_event_name "Stop"
+                                    :stop_hook_active false})
+        role-only-join (json/write-str {:session_id "session-holon"
+                                        :hook_event_name "PostToolUse"
+                                        :tool_name "mcp__plugin_agent-orchestrator_bus__join"
+                                        :tool_input {:role "reviewer"}})]
+    (try
+      (is (= "claude-holon" (main/hook-agent root joined "claude-arch" true))
+          "a successful join records the new id for this session")
+      (is (= "claude-holon" (main/hook-agent root stop "claude-arch" false))
+          "later hooks use the joined id")
+      (is (= "claude-arch" (main/hook-agent root other-stop "claude-arch" false))
+          "another session keeps its configured id")
+      (is (= "claude-holon" (main/hook-agent root role-only-join "claude-arch" true))
+          "a role-only join does not reset the session id")
+      (finally
+        (doseq [f (reverse (file-seq root))] (.delete f))))))
+
+(deftest stop-hook-blocks-actionable-events-when-idle
+  (let [[c a b] (fresh)]
+    (log/append! c {:channel "general" :kind "turn" :from "arch" :to "impl" :body "next turn"})
+    (is (= "block" (-> (main/stop-decision c b {:stop_hook_active false :background_tasks []})
+                       (json/read-str :key-fn keyword) :decision)))))
+
+(deftest stop-hook-defers-to-background-work
+  (let [[c a b] (fresh)]
+    (log/append! c {:channel "general" :kind "turn" :from "arch" :to "impl" :body "next turn"})
+    (is (nil? (main/stop-decision c b {:stop_hook_active false
+                                       :background_tasks [{:id "task-1" :type "subagent" :status "running"
+                                                           :description "implement the turn" :agent_type "coder"}]}))
+        "a running subagent will wake the session itself")
+    (log/append! c {:channel "general" :kind "message" :from "arch" :to "impl" :body "reply"})
+    (is (nil? (main/stop-decision c b {:stop_hook_active false
+                                       :background_tasks [{:id "task-2" :type "shell" :status "running"
+                                                           :description "measure" :command "jolt test"}]}))
+        "direct mail also waits for in-flight background work")))
 
 (deftest turns-lead-the-inbox
   (let [[c a b] (fresh)

@@ -74,7 +74,11 @@ The server pushes in three ways. Use whichever the harness supports.
    then exits 2 and describes it on stderr. That is the contract for Claude
    Code's `asyncRewake` hooks. `brief` prints an unread summary for
    SessionStart. `brief --stop-hook` blocks a Stop while it is the agent's turn
-   or it has unread direct mail.
+   or it has unread direct mail, provided no background task is active. A
+   background subagent or task wakes the session itself, so blocking again would
+   only interrupt it with a duplicate nudge. The Claude plugin observes
+   successful `join` calls and records the selected agent id per Claude session,
+   so runtime id changes also use the right watcher and Stop summary.
 3. **`wait` tool.** A blocking long-poll inside a tool call. Use it for
    harnesses with neither push nor hooks.
 
@@ -111,9 +115,11 @@ claude plugin marketplace add /path/to/agent-orchestrator
 claude plugin install agent-orchestrator@agent-orchestrator
 ```
 
-It registers the `bus` MCP server and the SessionStart/Stop hooks
+It registers the `bus` MCP server and the SessionStart/Stop/PostToolUse hooks
 (`harness/claude`). The agent id and role default to `claude-arch` and
-`architect`; change them with `/plugin configure agent-orchestrator`.
+`architect`; change them with `/plugin configure agent-orchestrator`. Give each
+concurrently running session its own agent id. A successful runtime
+`join(agent: "...")` is also tracked by the hooks for that Claude session.
 
 Start it with push enabled:
 
@@ -122,7 +128,7 @@ claude --dangerously-load-development-channels plugin:agent-orchestrator@agent-o
 ```
 
 Without channels the hooks still deliver: `brief` at session start, a
-`brief --stop-hook` that blocks a Stop while mail is pending, and an
+`brief --stop-hook` that blocks an idle Stop while mail is pending, and an
 `asyncRewake` watcher that wakes the idle session.
 
 To wire it up by hand instead, put the server in `.mcp.json`:

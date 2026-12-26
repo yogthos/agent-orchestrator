@@ -5,6 +5,13 @@
       { "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
         "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ao-hook\" watch" }
     ]}],
+    "PostToolUse": [{
+      "matcher": "mcp__plugin_agent-orchestrator_bus__join|mcp__bus__join",
+      "hooks": [
+        { "type": "command", "timeout": 10,
+          "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ao-hook\" join" }
+      ]
+    }],
     "Stop": [{ "hooks": [
       { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ao-hook\" stop" },
       { "type": "command", "async": true, "asyncRewake": true, "timeout": 3600,
