@@ -10,10 +10,11 @@
                                                 block until new events for ID; exit 2, describe
                                                 them on stderr and print the newest id on stdout
                                                 (Claude Code asyncRewake hook, opencode plugin)
-    agent-orchestrator brief --agent ID         unread summary for a SessionStart hook
-    agent-orchestrator brief --agent ID --stop-hook
-                                                Stop hook: block for actionable unread mail
-                                                when no background work is active
+    agent-orchestrator brief --agent ID [--format agy]
+                                                unread summary for a SessionStart hook
+    agent-orchestrator brief --agent ID --stop-hook [--format agy]
+                                                Stop hook: block/continue for actionable unread
+                                                mail when no background work is active
     agent-orchestrator send --to ID [--from human] [--subject S] TEXT...
     agent-orchestrator history [--limit N] [--query Q] [--workflow W]
     agent-orchestrator roster
@@ -66,34 +67,61 @@
   (let [id (or agent (env "AO_AGENT") (die "pass --agent or set AO_AGENT"))]
     (or (log/agent-row conn id) (die (str "agent " id " has not joined")))))
 
+(defn- join-agent-from-hook
+  "Extract the requested :agent id from a successful PostToolUse join payload
+  (Claude Code or Antigravity agy)."
+  [parsed]
+  (when (str/blank? (str (:error parsed)))
+    (if-let [tool-input (:tool_input parsed)]
+      (:agent tool-input)
+      (when-let [{:keys [name args]} (:toolCall parsed)]
+        (let [tool-name (str name)
+              mcp-tool (or (:ToolName args) (:toolName args))
+              mcp-server (str (or (:ServerName args) (:serverName args)))
+              bus-server? (or (= "bus" mcp-server)
+                              (str/ends-with? mcp-server "_bus")
+                              (str/ends-with? mcp-server "-bus")
+                              (str/includes? mcp-server "agent-orchestrator"))]
+          (cond
+            (and (= "join" mcp-tool) bus-server?)
+            (or (get-in args [:Arguments :agent]) (get-in args [:arguments :agent]))
+
+            (and (re-find #"(?:^|[_\-/])join$" tool-name)
+                 (or (str/includes? tool-name "bus")
+                     (str/includes? tool-name "agent-orchestrator")))
+            (:agent args)))))))
+
 (defn hook-agent
-  "Resolve the bus id for a Claude hook session, optionally recording a join."
+  "Resolve the bus id for a hook session (Claude Code or agy), optionally recording a join."
   [root input default record?]
-  (let [{:keys [session_id tool_input]} (try
-                                          (json/read-str (str input) :key-fn keyword)
-                                          (catch Throwable _ {}))
-        session? (log/valid-id? session_id)
+  (let [parsed (try
+                 (json/read-str (str input) :key-fn keyword)
+                 (catch Throwable _ {}))
+        session-id (or (:session_id parsed) (:conversationId parsed))
+        session? (log/valid-id? session-id)
         file (when (and root session?)
-               (io/file (str root) "session-agents" session_id))
+               (io/file (str root) "session-agents" session-id))
         saved (when (and file (.isFile file))
                 (let [id (str/trim (slurp file))]
                   (when (log/valid-id? id) id)))
-        requested (when record? (:agent tool_input))
+        requested (when record? (join-agent-from-hook parsed))
         id (or (when (log/valid-id? requested) requested) saved default)]
-    (when (and file record? (log/valid-id? id))
+    (when (and file record? (log/valid-id? requested))
       (.mkdirs (.getParentFile file))
-      (spit file id))
+      (spit file requested))
     id))
 
 (defn- run-hook-agent [_ {:keys [record agent session]}]
   (let [default (or agent (env "AO_AGENT") (die "pass --agent or set AO_AGENT"))
         input (slurp *in*)]
     (if session
-      (let [id (:session_id (try
-                              (json/read-str input :key-fn keyword)
-                              (catch Throwable _ {})))]
+      (let [parsed (try
+                     (json/read-str input :key-fn keyword)
+                     (catch Throwable _ {}))
+            id (or (:session_id parsed) (:conversationId parsed))]
         (when (log/valid-id? id) (println id)))
-      (println (hook-agent (env "CLAUDE_PLUGIN_DATA") input default (boolean record))))))
+      (println (hook-agent (or (env "CLAUDE_PLUGIN_DATA") (env "PLUGIN_DATA"))
+                           input default (boolean record))))))
 
 (defn- one-line [{:keys [id kind from subject body at]}]
   (let [text (str/replace (str (or subject body)) #"\s+" " ")]
@@ -152,22 +180,42 @@
            "\nUse the agent-orchestrator `inbox` tool to read them."))))
 
 (defn stop-decision
-  "A Stop hook block for actionable unread events, unless background work is active."
-  [conn agent input]
-  (when (and (not (:stop_hook_active input))
-             (empty? (:background_tasks input)))
-    (let [events (log/inbox conn agent 500)
-          pressing (filter #(or (= "turn" (:kind %)) (= (:id agent) (:to %))) events)]
-      (when (seq pressing)
-        (json/write-str {:decision "block" :reason (brief-text conn agent)})))))
+  "A Stop hook block for actionable unread events, unless background work is active.
+  Supports Claude Code / Kimi Code payloads (default) and Antigravity agy (:format \"agy\")."
+  ([conn agent input] (stop-decision conn agent input nil))
+  ([conn agent input format]
+   (when (and (not (:stop_hook_active input))
+              (not (:continuationActive input))
+              (not= false (:fullyIdle input))
+              (let [tr (:terminationReason input)]
+                (or (nil? tr) (= "NO_TOOL_CALL" tr)))
+              (empty? (:background_tasks input)))
+     (let [events (log/inbox conn agent 500)
+           pressing (filter #(or (= "turn" (:kind %)) (= (:id agent) (:to %))) events)]
+       (when (seq pressing)
+         (json/write-str {:decision (if (= "agy" format) "continue" "block")
+                          :reason (brief-text conn agent)}))))))
 
-(defn- run-brief [conn {:keys [stop-hook agent]}]
-  (let [id (or agent (env "AO_AGENT") (die "pass --agent or set AO_AGENT"))]
-    (when-let [agent-row (log/agent-row conn id)]
+(defn agy-session-start
+  "Format a brief message as an Antigravity SessionStart hook payload."
+  [text]
+  (if text
+    (json/write-str {:injectSteps [{:systemMessage {:systemMessage text}}]})
+    "{}"))
+
+(defn- run-brief [conn {:keys [stop-hook agent format]}]
+  (let [id (or agent (env "AO_AGENT") (die "pass --agent or set AO_AGENT"))
+        agent-row (log/agent-row conn id)]
+    (if (= "agy" format)
       (if stop-hook
         (let [input (try (json/read-str (slurp *in*) :key-fn keyword) (catch Throwable _ {}))]
-          (some->> (stop-decision conn agent-row input) println))
-        (some-> (brief-text conn agent-row) println)))))
+          (println (or (when agent-row (stop-decision conn agent-row input "agy")) "{}")))
+        (println (agy-session-start (when agent-row (brief-text conn agent-row)))))
+      (when agent-row
+        (if stop-hook
+          (let [input (try (json/read-str (slurp *in*) :key-fn keyword) (catch Throwable _ {}))]
+            (some->> (stop-decision conn agent-row input) println))
+          (some-> (brief-text conn agent-row) println))))))
 
 (defn- run-send [conn {:keys [to from subject args]}]
   (when-not to (die "send needs --to"))

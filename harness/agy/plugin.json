@@ -1,0 +1,8 @@
+{
+  "name": "agent-orchestrator",
+  "version": "0.1.0",
+  "description": "Agent bus MCP server plus lifecycle hooks for pending mail and workflow turns. Needs the agent-orchestrator binary on PATH.",
+  "author": {
+    "name": "Dmitri Sotnikov"
+  }
+}

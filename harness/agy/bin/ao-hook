@@ -1,0 +1,45 @@
+#!/bin/sh
+# Hook entry point for the agent-orchestrator Antigravity (agy) plugin.
+#   ao-hook brief       SessionStart summary of unread events
+#   ao-hook stop        Stop hook: continue once for actionable mail when idle
+#   ao-hook join        remember a runtime join for this conversation
+AO_AGENT="${AO_AGENT:-agy-arch}"
+export AO_AGENT
+
+AO_BIN="${AO_BIN:-agent-orchestrator}"
+if ! command -v "$AO_BIN" >/dev/null 2>&1 && [ -x "$HOME/bin/agent-orchestrator" ]; then
+  AO_BIN="$HOME/bin/agent-orchestrator"
+fi
+
+resolve_agent() {
+  if [ "$1" = "record" ]; then
+    resolved=$(printf '%s' "$input" | "$AO_BIN" hook-agent --agent "$AO_AGENT" --record 2>/dev/null)
+  else
+    resolved=$(printf '%s' "$input" | "$AO_BIN" hook-agent --agent "$AO_AGENT" 2>/dev/null)
+  fi
+  if [ -n "$resolved" ]; then
+    AO_AGENT=$resolved
+    export AO_AGENT
+  fi
+}
+
+case "$1" in
+  brief)
+    input=$(cat)
+    resolve_agent
+    "$AO_BIN" brief --format agy 2>/dev/null || printf '{}\n'
+    exit 0 ;;
+  stop)
+    input=$(cat)
+    resolve_agent
+    printf '%s' "$input" | "$AO_BIN" brief --stop-hook --format agy 2>/dev/null || printf '{}\n'
+    exit 0 ;;
+  join)
+    input=$(cat)
+    resolve_agent record
+    printf '{}\n'
+    exit 0 ;;
+  *)
+    echo "usage: ao-hook brief|stop|join" >&2
+    exit 1 ;;
+esac

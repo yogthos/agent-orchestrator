@@ -396,6 +396,80 @@
       (finally
         (doseq [f (reverse (file-seq root))] (.delete f))))))
 
+(deftest agy-hooks-follow-runtime-join
+  (let [root (io/file (System/getProperty "java.io.tmpdir")
+                      (str "ao-agy-hook-test-" (System/nanoTime)))
+        joined (json/write-str {:conversationId "conv-123"
+                                :hookEventName "PostToolUse"
+                                :toolCall {:name "call_mcp_tool"
+                                           :args {:ServerName "bus"
+                                                  :ToolName "join"
+                                                  :Arguments {:agent "agy-planner" :role "planner"}}}})
+        failed-join (json/write-str {:conversationId "conv-123"
+                                     :hookEventName "PostToolUse"
+                                     :error "tool failed"
+                                     :toolCall {:name "call_mcp_tool"
+                                                :args {:ServerName "bus"
+                                                       :ToolName "join"
+                                                       :Arguments {:agent "agy-broken"}}}})
+        other-tool (json/write-str {:conversationId "conv-other"
+                                    :hookEventName "PostToolUse"
+                                    :toolCall {:name "call_mcp_tool"
+                                               :args {:ServerName "jolt-lsp"
+                                                      :ToolName "join"
+                                                      :Arguments {:agent "wrong-server"}}}})
+        stop (json/write-str {:conversationId "conv-123"
+                              :hookEventName "Stop"
+                              :terminationReason "NO_TOOL_CALL"
+                              :fullyIdle true
+                              :continuationActive false})
+        direct-join (json/write-str {:conversationId "conv-direct"
+                                     :hookEventName "PostToolUse"
+                                     :toolCall {:name "mcp__bus__join"
+                                                :args {:agent "agy-reviewer"}}})]
+    (try
+      (is (= "agy-planner" (main/hook-agent root joined "agy-arch" true))
+          "a successful call_mcp_tool join records the new id for this conversation")
+      (is (= "agy-planner" (main/hook-agent root failed-join "agy-arch" true))
+          "a failed join does not overwrite the recorded id")
+      (is (= "agy-planner" (main/hook-agent root stop "agy-arch" false))
+          "later hooks use the joined id")
+      (is (= "agy-arch" (main/hook-agent root other-tool "agy-arch" true))
+          "unrelated MCP servers do not alter the recorded agent")
+      (is (= "agy-reviewer" (main/hook-agent root direct-join "agy-arch" true))
+          "direct bus join tool calls are also recorded")
+      (finally
+        (doseq [f (reverse (file-seq root))] (.delete f))))))
+
+(deftest agy-stop-and-session-start-hooks
+  (let [[c a b] (fresh)]
+    (log/append! c {:channel "general" :kind "turn" :from "arch" :to "impl" :body "next turn"})
+    (let [res (json/read-str (main/stop-decision c b {:terminationReason "NO_TOOL_CALL"
+                                                      :fullyIdle true
+                                                      :continuationActive false}
+                                                 "agy")
+                             :key-fn keyword)]
+      (is (= "continue" (:decision res)))
+      (is (re-find #"unacknowledged event" (:reason res))))
+    (is (nil? (main/stop-decision c b {:terminationReason "NO_TOOL_CALL"
+                                       :fullyIdle true
+                                       :continuationActive true}
+                                  "agy"))
+        "does not loop when continuationActive is true")
+    (is (nil? (main/stop-decision c b {:terminationReason "NO_TOOL_CALL"
+                                       :fullyIdle false
+                                       :continuationActive false}
+                                  "agy"))
+        "defers while background tasks are running")
+    (is (nil? (main/stop-decision c b {:terminationReason "USER_CANCELED"
+                                       :fullyIdle true
+                                       :continuationActive false}
+                                  "agy"))
+        "does not force continue after user cancel")
+    (is (= "{}" (main/agy-session-start nil)))
+    (let [start (json/read-str (main/agy-session-start "hello bus") :key-fn keyword)]
+      (is (= "hello bus" (get-in start [:injectSteps 0 :systemMessage :systemMessage]))))))
+
 (deftest stop-hook-blocks-actionable-events-when-idle
   (let [[c a b] (fresh)]
     (log/append! c {:channel "general" :kind "turn" :from "arch" :to "impl" :body "next turn"})

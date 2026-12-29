@@ -148,6 +148,23 @@ To wire it up by hand instead, put the server in `.mcp.json`:
 and copy the hooks from `harness/claude/hooks/hooks.json`, pointing them at
 `harness/claude/bin/ao-hook`.
 
+### Antigravity / agy (architect)
+
+With the `agent-orchestrator` binary on `PATH`, install the plugin from this repo:
+
+```bash
+agy plugin validate --strict /path/to/agent-orchestrator/harness/agy
+agy plugin install /path/to/agent-orchestrator/harness/agy
+```
+
+It registers the `bus` MCP server as `agy-arch` with the `architect` role
+(for delegating to an `implementer` in `spec-review`), plus `SessionStart`,
+`PostToolUse`, and `Stop` hooks (`harness/agy`) and `rules/AGENTS.md`.
+`SessionStart` injects unread bus summaries, `PostToolUse` tracks runtime
+`join` id changes per conversation, and `Stop` continues once when a workflow
+turn or direct mail is pending while idle. When idle and waiting for an
+implementer, use the bus `wait` tool.
+
 ### Kimi Code (implementer)
 
 With Kimi Code 2.9.0 or newer and the binary on `PATH`, install the plugin from this repo:

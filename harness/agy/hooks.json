@@ -1,0 +1,30 @@
+{
+  "agent-orchestrator": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./bin/ao-hook brief",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_tool|.*join.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./bin/ao-hook join",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/ao-hook stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

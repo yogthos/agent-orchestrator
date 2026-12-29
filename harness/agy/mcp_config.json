@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "bus": {
+      "command": "agent-orchestrator",
+      "args": ["mcp"],
+      "env": {
+        "AO_AGENT": "agy-arch",
+        "AO_ROLE": "architect",
+        "AO_HARNESS": "agy",
+        "AO_PUSH": "off"
+      }
+    }
+  }
+}
